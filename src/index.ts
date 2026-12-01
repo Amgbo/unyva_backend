@@ -35,6 +35,7 @@ import recommendationRoutes from './routes/recommendationRoutes.js';
 import dealRoutes from './routes/dealRoutes.js';
 import throneRoutes from './routes/throneRoutes.js';
 import leaderboardRoutes from './routes/leaderboardRoutes.js';
+import listingFeeRoutes from './routes/listingFeeRoutes.js';
 import { foundItemsRouter } from './routes/foundItemsRoutes.js';
 import { notificationService } from './services/notificationService.js';
 import { companionRoutes } from './routes/companion/companionRoutes.js';
@@ -173,6 +174,7 @@ app.use('/api/recommendations', recommendationRoutes);
 app.use('/api/deals', dealRoutes);
 app.use('/api/thrones', throneRoutes);
 app.use('/api/leaderboard', leaderboardRoutes);
+app.use('/api/listing-fees', listingFeeRoutes);
 app.use('/api/found-items', foundItemsRouter);
 console.log('✅ Found Items routes registered at /api/found-items');
 

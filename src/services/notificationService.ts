@@ -680,6 +680,33 @@ export class NotificationService {
   }
 
   /**
+   * Create notification when a paid listing goes live after its fee is confirmed
+   */
+  async createListingPublishedNotification(
+    studentId: string,
+    listingType: 'product' | 'service',
+    listingId: number,
+    listingTitle: string
+  ): Promise<any> {
+    const notificationData: CreateNotificationData = {
+      user_id: studentId,
+      type: 'listing_payment',
+      title: 'Your ad is live',
+      message: `Payment received — your ad "${listingTitle}" is now live.`,
+      data: {
+        listing_type: listingType,
+        listing_id: listingId,
+        ...(listingType === 'product' ? { product_id: listingId } : { service_id: listingId }),
+        action: 'published'
+      },
+      priority: 'medium',
+      delivery_methods: ['push']
+    };
+
+    return this.createAndSend(notificationData);
+  }
+
+  /**
    * Create notification when a found item is claimed
    */
   async createFoundItemClaimedNotification(

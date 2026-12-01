@@ -1,13 +1,66 @@
 import { Request, Response } from 'express';
 import axios from 'axios';
+import type { PoolClient } from 'pg';
 import { pool } from '../db.js';
 import crypto from 'crypto';
 import { AuthRequest } from '../middleware/authMiddleware.js';
+import { fulfillListingPayment, isListingFeeReference } from '../services/listingFeeService.js';
 
 // Paystack keys from environment variables
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 const PAYSTACK_PUBLIC_KEY = process.env.PAYSTACK_PUBLIC_KEY;
 const PAYSTACK_WEBHOOK_SECRET = process.env.PAYSTACK_WEBHOOK_SECRET;
+
+const SUBSCRIPTION_DAYS = 30;
+
+const daysSince = (date: Date | string): number =>
+  Math.floor((Date.now() - new Date(date).getTime()) / (1000 * 60 * 60 * 24));
+
+const isSubscriptionActive = (hasPaid: boolean, paymentDate: Date | string | null): boolean =>
+  Boolean(hasPaid) && (!paymentDate || daysSince(paymentDate) <= SUBSCRIPTION_DAYS);
+
+type SubscriptionPaymentOutcome =
+  | { outcome: 'activated'; student: any }
+  | { outcome: 'already_counted'; student: any }
+  | { outcome: 'not_found' };
+
+/**
+ * Records a successful subscription payment, including renewals after expiry.
+ *
+ * A payment only counts if Paystack says it happened after the payment already
+ * on record. That makes repeated verify/webhook calls for the same payment
+ * harmless, and stops an old reference from being replayed to renew for free.
+ */
+const applySubscriptionPayment = async (
+  client: PoolClient,
+  lookup: { column: 'student_id' | 'email'; value: string },
+  paidAt: string | null
+): Promise<SubscriptionPaymentOutcome> => {
+  const current = await client.query(
+    `SELECT student_id, has_paid, payment_date FROM students WHERE ${lookup.column} = $1 FOR UPDATE`,
+    [lookup.value]
+  );
+  if (current.rows.length === 0) {
+    return { outcome: 'not_found' };
+  }
+
+  const updated = await client.query(
+    `UPDATE students
+        SET has_paid = true, payment_date = COALESCE($2::timestamptz, NOW())
+      WHERE student_id = $1
+        AND (
+          has_paid = false
+          OR payment_date IS NULL
+          OR ($2::timestamptz IS NOT NULL AND payment_date < $2::timestamptz)
+        )
+      RETURNING *`,
+    [current.rows[0].student_id, paidAt]
+  );
+
+  return updated.rows[0]
+    ? { outcome: 'activated', student: updated.rows[0] }
+    : { outcome: 'already_counted', student: current.rows[0] };
+};
 
 export const initializePayment = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -98,6 +151,12 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
+    if (await isListingFeeReference(reference)) {
+      console.warn(`❌ Verify payment rejected: ${reference} is a listing fee, not a subscription`);
+      res.status(400).json({ success: false, message: 'This payment is not a subscription payment' });
+      return;
+    }
+
     // Verify payment with Paystack
     const response = await axios.get(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       headers: {
@@ -107,6 +166,13 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
     });
 
     const { data } = response.data;
+
+    // A listing fee has the same amount as the subscription; never let one unlock the other.
+    if (data?.metadata?.purpose === 'listing_fee') {
+      console.warn(`❌ Verify payment rejected: ${reference} is a listing fee, not a subscription`);
+      res.status(400).json({ success: false, message: 'This payment is not a subscription payment' });
+      return;
+    }
 
     if (data.status === 'success') {
       // Additional safety checks: ensure the transaction amount and metadata match expectations
@@ -141,47 +207,45 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
       try {
         await client.query('BEGIN');
 
-        // Check if already paid to prevent duplicate updates
-        // Coerce student_id to string to avoid type mismatches between metadata and DB
-        const checkQuery = `SELECT has_paid FROM students WHERE student_id = $1 FOR UPDATE;`;
-        const checkResult = await client.query(checkQuery, [String(student_id)]);
+        const applied = await applySubscriptionPayment(
+          client,
+          { column: 'student_id', value: String(student_id) },
+          data.paid_at || data.paidAt || null
+        );
+        await client.query('COMMIT');
 
-        if (checkResult.rows.length === 0) {
-          await client.query('ROLLBACK');
+        if (applied.outcome === 'not_found') {
           console.error(`❌ Student not found - student: ${student_id}, ref: ${reference}`);
           res.status(404).json({ error: 'Student not found' });
           return;
         }
 
-        if (checkResult.rows[0].has_paid) {
-          await client.query('COMMIT');
-          console.log(`⚠️  Payment already verified - student: ${student_id}, ref: ${reference}`);
-          res.json({
-            success: true,
-            message: 'Payment already verified',
-            student_id,
-            transaction: data,
-          });
+        if (applied.outcome === 'already_counted') {
+          if (isSubscriptionActive(applied.student.has_paid, applied.student.payment_date)) {
+            console.log(`⚠️  Payment already verified - student: ${student_id}, ref: ${reference}`);
+            res.json({
+              success: true,
+              message: 'Payment already verified',
+              student_id,
+              transaction: data,
+            });
+          } else {
+            // An older payment that was already used for a past month.
+            console.warn(`❌ Old payment reused for renewal - student: ${student_id}, ref: ${reference}`);
+            res.status(400).json({
+              success: false,
+              message: 'This payment was already used for an earlier month. Please make a new payment to renew.',
+            });
+          }
           return;
         }
-
-        // Update student payment status in database using student_id
-        const updateQuery = `
-          UPDATE students
-          SET has_paid = true, payment_date = NOW()
-          WHERE student_id = $1
-          RETURNING *;
-        `;
-
-        const result = await client.query(updateQuery, [String(student_id)]);
-        await client.query('COMMIT');
 
         console.log(`✅ Payment verified and updated - student: ${student_id}, ref: ${reference}, amount: ${data.amount} pesewas`);
 
         res.json({
           success: true,
           message: 'Payment verified and student updated',
-          student: result.rows[0],
+          student: applied.student,
           transaction: data,
         });
       } catch (error) {
@@ -241,21 +305,12 @@ export const getPaymentStatus = async (req: AuthRequest, res: Response): Promise
 
     const { has_paid, payment_date } = result.rows[0];
 
-    // Check if payment is within 30 days
-    let isPaymentValid = has_paid;
-    if (has_paid && payment_date) {
-      const paymentDate = new Date(payment_date);
-      const currentDate = new Date();
-      const daysDifference = Math.floor((currentDate.getTime() - paymentDate.getTime()) / (1000 * 60 * 60 * 24));
-
-      // If more than 30 days have passed, payment is no longer valid
-      if (daysDifference > 30) {
-        console.log(`⚠️  Payment expired - student: ${studentId}, paid on: ${payment_date}, ${daysDifference} days ago`);
-        isPaymentValid = false;
-      }
+    const isPaymentValid = isSubscriptionActive(has_paid, payment_date);
+    if (has_paid && !isPaymentValid) {
+      console.log(`⚠️  Payment expired - student: ${studentId}, paid on: ${payment_date}, ${daysSince(payment_date)} days ago`);
     }
 
-    const daysRemaining = has_paid && payment_date ? Math.max(0, 30 - Math.floor((new Date().getTime() - new Date(payment_date).getTime()) / (1000 * 60 * 60 * 24))) : 0;
+    const daysRemaining = has_paid && payment_date ? Math.max(0, SUBSCRIPTION_DAYS - daysSince(payment_date)) : 0;
     console.log(`✅ Payment status - student: ${studentId}, paid: ${isPaymentValid}, days_remaining: ${daysRemaining}`);
 
     res.json({
@@ -316,6 +371,15 @@ export const handleWebhook = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
+    // Listing fees share the GH₵5 amount with the subscription, so they must be
+    // routed away before the subscription logic below marks has_paid.
+    if (event.event === 'charge.success' && await isListingFeeReference(event.data?.reference, event.data?.metadata)) {
+      const outcome = await fulfillListingPayment(String(event.data?.reference ?? ''), event.data);
+      console.log(`Listing fee webhook - ref: ${event.data?.reference}, outcome: ${outcome}`);
+      res.status(200).json({ status: 'success' });
+      return;
+    }
+
     // Handle charge.success event
     if (event.event === 'charge.success') {
       const email = event.data?.customer?.email || null;
@@ -329,55 +393,30 @@ export const handleWebhook = async (req: Request, res: Response): Promise<void> 
         return;
       }
 
-      let checkQuery, updateQuery, params;
-      if (studentId) {
-        checkQuery = `SELECT has_paid FROM students WHERE student_id = $1;`;
-        updateQuery = `
-          UPDATE students
-          SET has_paid = true, payment_date = NOW()
-          WHERE student_id = $1
-          RETURNING *;
-        `;
-        params = [String(studentId)];
-      } else {
-        checkQuery = `SELECT has_paid FROM students WHERE email = $1;`;
-        updateQuery = `
-          UPDATE students
-          SET has_paid = true, payment_date = NOW()
-          WHERE email = $1
-          RETURNING *;
-        `;
-        params = [String(email)];
-      }
+      const lookup = studentId
+        ? { column: 'student_id' as const, value: String(studentId) }
+        : { column: 'email' as const, value: String(email) };
 
       // Use transaction to prevent race conditions
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        const applied = await applySubscriptionPayment(client, lookup, event.data?.paid_at || null);
+        await client.query('COMMIT');
 
-        // Check if already paid to prevent duplicate updates
-        const checkResult = await client.query(checkQuery, params);
-
-        if (checkResult.rows.length === 0) {
-          console.log(`Student not found for ${studentId ? 'student_id' : 'email'} ${params[0]}`);
-          await client.query('COMMIT');
+        if (applied.outcome === 'not_found') {
+          console.log(`Student not found for ${lookup.column} ${lookup.value}`);
           res.status(200).json({ status: 'success', message: 'Student not found' });
           return;
         }
 
-        if (checkResult.rows[0].has_paid) {
-          console.log(`Payment already confirmed for ${studentId ? 'student_id' : 'email'} ${params[0]}`);
-          await client.query('COMMIT');
+        if (applied.outcome === 'already_counted') {
+          console.log(`Payment already confirmed for ${lookup.column} ${lookup.value}`);
           res.status(200).json({ status: 'success', message: 'Payment already confirmed' });
           return;
         }
 
-        const result = await client.query(updateQuery, params);
-        await client.query('COMMIT');
-
-        if (result.rows.length > 0) {
-          console.log(`Payment confirmed via webhook for ${studentId ? 'student_id' : 'email'} ${params[0]}`);
-        }
+        console.log(`Payment confirmed via webhook for ${lookup.column} ${lookup.value}`);
       } catch (error) {
         await client.query('ROLLBACK');
         throw error;

@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import { pool } from '../db.js';
 
 export interface Service {
@@ -10,7 +11,7 @@ export interface Service {
   contact_method: 'WhatsApp' | 'Call' | 'SMS' | 'in_app';
   hall_id?: number;
   room_number?: string;
-  status: 'draft' | 'available' | 'reserved' | 'archived';
+  status: 'draft' | 'available' | 'reserved' | 'archived' | 'pending_payment';
   is_approved: boolean;
   view_count: number;
   price_negotiable: boolean;
@@ -387,12 +388,14 @@ const buildNestedComments = (parentId: number, allComments: any[]): any[] | unde
 };
 
 // -------------------------
-// Create new service
-export const createService = async (serviceData: CreateServiceData): Promise<Service> => {
-  const client = await pool.connect();
+// Create new service. Runs on the caller's client so the insert can share a
+// transaction with the free-ad quota claim.
+export const createService = async (
+  serviceData: CreateServiceData,
+  client: PoolClient,
+  initialStatus: 'available' | 'pending_payment' = 'available'
+): Promise<Service> => {
   try {
-    await client.query('BEGIN');
-
     const {
       student_id,
       title,
@@ -413,7 +416,7 @@ export const createService = async (serviceData: CreateServiceData): Promise<Ser
       (student_id, title, description, price, category, contact_method,
        hall_id, room_number, status, is_approved, price_negotiable, tags,
        availability_schedule, image_urls, updated_at, last_bumped_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'available', true, $9, $10, $11::jsonb, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $13, true, $9, $10, $11::jsonb, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
       RETURNING *
     `;
 
@@ -429,7 +432,8 @@ export const createService = async (serviceData: CreateServiceData): Promise<Ser
       price_negotiable,
       tags.length ? tags : null,
       JSON.stringify(availability_schedule || {}),
-      image_urls.length ? image_urls : null
+      image_urls.length ? image_urls : null,
+      initialStatus
     ];
 
     const result = await client.query(query, values);
@@ -464,20 +468,17 @@ export const createService = async (serviceData: CreateServiceData): Promise<Ser
       await client.query(imageQuery, imageValues);
     }
 
-    await client.query('COMMIT');
     return service;
   } catch (error) {
-    await client.query('ROLLBACK');
     console.error('Database error in createService:', error);
     throw error;
-  } finally {
-    client.release();
   }
 };
 
 // -------------------------
-// Update service (dynamic safe updates)
-export const updateService = async (id: number, updateData: UpdateServiceData): Promise<Service | null> => {
+// Update service (owner only). Returns null when the service doesn't exist or
+// belongs to someone else.
+export const updateService = async (id: number, ownerId: string, updateData: UpdateServiceData): Promise<Service | null> => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -539,14 +540,18 @@ export const updateService = async (id: number, updateData: UpdateServiceData): 
       throw new Error('No fields to update');
     }
 
-    // Finally add id param
-    values.push(id);
-    const idParamIndex = values.length;
+    // Finally add id and owner params
+    values.push(id, ownerId);
+    const idParamIndex = values.length - 1;
+    const ownerParamIndex = values.length;
+
+    // Only a confirmed listing fee may move an ad out of 'pending_payment'.
+    const statusGuard = updateData.status !== undefined ? ` AND status <> 'pending_payment'` : '';
 
     const query = `
       UPDATE services
       SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $${idParamIndex}
+      WHERE id = $${idParamIndex} AND student_id = $${ownerParamIndex}${statusGuard}
       RETURNING *
     `;
 
@@ -924,10 +929,23 @@ export const getProviderServicesGrouped = async (providerId: string) => {
       ORDER BY sb.created_at DESC
     `;
 
-    const [availableResult, pendingResult, bookedResult] = await Promise.all([
+    // Services saved beyond the free quota, waiting for their listing fee
+    const awaitingPaymentQuery = `
+      SELECT
+        s.*,
+        h.full_name as hall_name,
+        COALESCE((SELECT array_agg(si.image_url) FROM service_images si WHERE si.service_id = s.id), ARRAY[]::text[]) as images
+      FROM services s
+      LEFT JOIN university_halls h ON s.hall_id = h.id
+      WHERE s.student_id = $1 AND s.status = 'pending_payment'
+      ORDER BY s.created_at DESC
+    `;
+
+    const [availableResult, pendingResult, bookedResult, awaitingPaymentResult] = await Promise.all([
       pool.query(availableQuery, [providerId]),
       pool.query(pendingQuery, [providerId]),
-      pool.query(bookedQuery, [providerId])
+      pool.query(bookedQuery, [providerId]),
+      pool.query(awaitingPaymentQuery, [providerId])
     ]);
 
     const available = availableResult.rows.map(row => ({
@@ -962,7 +980,12 @@ export const getProviderServicesGrouped = async (providerId: string) => {
       images: Array.isArray(row.images) ? row.images : []
     }));
 
-    return { available, pending, booked };
+    const awaiting_payment = awaitingPaymentResult.rows.map(row => ({
+      ...row,
+      images: Array.isArray(row.images) ? row.images : []
+    }));
+
+    return { available, pending, booked, awaiting_payment };
   } catch (error) {
     console.error('Database error in getProviderServicesGrouped:', error);
     throw error;

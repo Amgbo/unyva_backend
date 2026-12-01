@@ -1,5 +1,79 @@
 import { pool } from './db.js';
 
+// Mirrors migrations/048_listing_fees.sql; keep the two in sync.
+async function ensureListingFeeSchema() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS free_listing_claims (
+      id SERIAL PRIMARY KEY,
+      student_id VARCHAR(20) NOT NULL REFERENCES students(student_id) ON DELETE CASCADE,
+      listing_type VARCHAR(10) NOT NULL CHECK (listing_type IN ('product', 'service')),
+      listing_id INTEGER NOT NULL,
+      claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_free_listing_claims_student_claimed
+      ON free_listing_claims(student_id, claimed_at);
+
+    CREATE TABLE IF NOT EXISTS listing_payments (
+      id SERIAL PRIMARY KEY,
+      reference VARCHAR(100) NOT NULL UNIQUE,
+      student_id VARCHAR(20) REFERENCES students(student_id) ON DELETE SET NULL,
+      listing_type VARCHAR(10) NOT NULL CHECK (listing_type IN ('product', 'service')),
+      listing_id INTEGER NOT NULL,
+      listing_title TEXT,
+      amount_pesewas INTEGER NOT NULL CHECK (amount_pesewas > 0),
+      currency VARCHAR(3) NOT NULL DEFAULT 'GHS',
+      status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'success', 'failed')),
+      authorization_url TEXT,
+      channel VARCHAR(30),
+      paystack_transaction_id BIGINT,
+      paid_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_listing_payments_student ON listing_payments(student_id);
+    CREATE INDEX IF NOT EXISTS idx_listing_payments_listing ON listing_payments(listing_type, listing_id);
+    CREATE INDEX IF NOT EXISTS idx_listing_payments_status_paid ON listing_payments(status, paid_at);
+  `);
+
+  const statusConstraints: Array<{ table: 'products' | 'services'; statuses: string[] }> = [
+    { table: 'products', statuses: ['draft', 'available', 'reserved', 'sold', 'archived', 'pending', 'pending_payment'] },
+    { table: 'services', statuses: ['draft', 'available', 'reserved', 'archived', 'pending_payment'] },
+  ];
+
+  for (const { table, statuses } of statusConstraints) {
+    const existing = await pool.query(
+      `SELECT conname, pg_get_constraintdef(oid) AS def
+         FROM pg_constraint
+        WHERE conrelid = $1::regclass AND contype = 'c'
+          AND pg_get_constraintdef(oid) ILIKE '%status%'`,
+      [table]
+    );
+
+    if (existing.rows.some((row) => String(row.def).includes('pending_payment'))) {
+      continue;
+    }
+
+    console.log(`🔧 Allowing 'pending_payment' status on ${table}...`);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const row of existing.rows) {
+        await client.query(`ALTER TABLE ${table} DROP CONSTRAINT "${String(row.conname).replace(/"/g, '""')}"`);
+      }
+      const allowed = statuses.map((s) => `'${s}'`).join(', ');
+      await client.query(`ALTER TABLE ${table} ADD CONSTRAINT ${table}_status_check CHECK (status IN (${allowed}))`);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  console.log('✅ Listing fee tables and statuses ready');
+}
+
 async function initializeDatabase() {
   try {
     console.log('Testing database connection...');
@@ -401,6 +475,8 @@ async function initializeDatabase() {
     // been replaced by the PostGIS-based hotspot schema. Schema creation and
     // seeding are managed by migrations/SQL files, not runtime initialization.
     console.log('✅ Hotspot module uses PostGIS schema (managed by migrations)');
+
+    await ensureListingFeeSchema();
 
     console.log('🎉 Database initialization completed successfully!');
 

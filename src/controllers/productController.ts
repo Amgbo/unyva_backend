@@ -21,6 +21,11 @@ import {
   UpdateProductData,
   SellerProductsGrouped
 } from '../models/productModel.js';
+import { getQuota, hasFreeSlot, recordFreeClaim } from '../services/listingFeeService.js';
+
+// 'pending_payment' is deliberately absent: only a confirmed listing fee may
+// change it. 'pending' is set by orders, not by sellers.
+const SELLER_SETTABLE_PRODUCT_STATUSES: string[] = ['available', 'reserved', 'sold', 'archived'];
 
 // GET: All available products (excluding user's own products)
 export const getAllAvailableProducts = async (req: Request, res: Response): Promise<void> => {
@@ -59,7 +64,8 @@ export const getProduct = async (req: Request<{ id: string }>, res: Response): P
 
     const product = await getProductById(productId);
 
-    if (!product) {
+    // Unpaid ads are not public; their owner sees them in My Listings.
+    if (!product || product.status === 'pending_payment') {
       res.status(404).json({
         success: false,
         error: 'Product not found'
@@ -159,12 +165,37 @@ export const createNewProduct = async (req: AuthRequest, res: Response): Promise
       return;
     }
 
-    const product = await createProduct(productData);
+    const client = await pool.connect();
+    let product;
+    let isFree: boolean;
+    try {
+      await client.query('BEGIN');
+      isFree = await hasFreeSlot(client, studentId);
+      product = await createProduct(productData, client, isFree ? 'available' : 'pending_payment');
+      if (isFree) {
+        await recordFreeClaim(client, studentId, 'product', product.id);
+      }
+      await client.query('COMMIT');
+    } catch (txError) {
+      await client.query('ROLLBACK');
+      throw txError;
+    } finally {
+      client.release();
+    }
+
+    const quota = await getQuota(studentId);
 
     res.status(201).json({
       success: true,
-      message: 'Product created successfully',
-      product
+      message: isFree
+        ? 'Product created successfully'
+        : 'Product saved. Pay the listing fee to publish it.',
+      product,
+      payment_required: !isFree,
+      listing_fee: isFree
+        ? undefined
+        : { listing_type: 'product', listing_id: product.id, amount_pesewas: quota.fee_pesewas },
+      quota
     });
   } catch (error) {
     console.error('❌ Error creating product:', error);
@@ -215,7 +246,30 @@ export const updateExistingProduct = async (req: AuthRequest, res: Response): Pr
       quantity: req.body.quantity ? parseInt(req.body.quantity, 10) : undefined
     };
 
-    const updatedProduct = await updateProduct(productId, updateData);
+    if (updateData.status !== undefined) {
+      if (!SELLER_SETTABLE_PRODUCT_STATUSES.includes(updateData.status)) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid status',
+          allowed: SELLER_SETTABLE_PRODUCT_STATUSES
+        });
+        return;
+      }
+
+      const current = await pool.query(
+        'SELECT status FROM products WHERE id = $1 AND student_id = $2',
+        [productId, studentId]
+      );
+      if (current.rows[0]?.status === 'pending_payment') {
+        res.status(402).json({
+          success: false,
+          error: 'Pay the listing fee to publish this ad'
+        });
+        return;
+      }
+    }
+
+    const updatedProduct = await updateProduct(productId, studentId, updateData);
 
     if (!updatedProduct) {
       res.status(404).json({

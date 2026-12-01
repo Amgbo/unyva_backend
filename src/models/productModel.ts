@@ -1,4 +1,5 @@
 // productModel.ts
+import type { PoolClient } from 'pg';
 import { pool } from '../db.js';
 
 export interface Product {
@@ -12,7 +13,7 @@ export interface Product {
   contact_method: 'WhatsApp' | 'Call' | 'SMS' | 'in_app';
   hall_id?: number;
   room_number?: string;
-  status: 'draft' | 'available' | 'pending' | 'reserved' | 'sold' | 'archived';
+  status: 'draft' | 'available' | 'pending' | 'reserved' | 'sold' | 'archived' | 'pending_payment';
   is_approved: boolean;
   view_count: number;
   price_negotiable: boolean;
@@ -39,6 +40,7 @@ export interface SellerProductsGrouped {
     };
   }[];
   sold: ProductWithImages[];
+  awaiting_payment: ProductWithImages[];
 }
 
 export interface ProductImage {
@@ -222,8 +224,13 @@ export const getProductById = async (id: number): Promise<ProductWithImages | nu
   }
 };
 
-// Create new product
-export const createProduct = async (productData: CreateProductData): Promise<Product> => {
+// Create new product. Runs on the caller's client so the insert can share a
+// transaction with the free-ad quota claim.
+export const createProduct = async (
+  productData: CreateProductData,
+  client: PoolClient,
+  initialStatus: 'available' | 'pending_payment' = 'available'
+): Promise<Product> => {
   try {
     const {
       student_id,
@@ -248,7 +255,7 @@ export const createProduct = async (productData: CreateProductData): Promise<Pro
       INSERT INTO products
       (student_id, title, price, description, category, condition, contact_method,
        hall_id, room_number, status, is_approved, price_negotiable, tags, quantity, updated_at, last_bumped_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'available', true, $10, $11, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, true, $10, $11, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
       RETURNING *
     `;
 
@@ -264,10 +271,11 @@ export const createProduct = async (productData: CreateProductData): Promise<Pro
       room_number,
       price_negotiable,
       tags,
-      quantity
+      quantity,
+      initialStatus
     ];
 
-    const result = await pool.query(query, values);
+    const result = await client.query(query, values);
     const product = result.rows[0];
 
     // Add images if provided
@@ -278,7 +286,7 @@ export const createProduct = async (productData: CreateProductData): Promise<Pro
       `;
 
       for (let i = 0; i < image_urls.length; i++) {
-        await pool.query(imageQuery, [product.id, image_urls[i], i === 0, i]);
+        await client.query(imageQuery, [product.id, image_urls[i], i === 0, i]);
       }
     }
 
@@ -289,8 +297,9 @@ export const createProduct = async (productData: CreateProductData): Promise<Pro
   }
 };
 
-// Update product
-export const updateProduct = async (id: number, updateData: UpdateProductData): Promise<Product | null> => {
+// Update product (owner only). Returns null when the product doesn't exist or
+// belongs to someone else.
+export const updateProduct = async (id: number, ownerId: string, updateData: UpdateProductData): Promise<Product | null> => {
   try {
     const fields = [];
     const values = [];
@@ -353,12 +362,15 @@ export const updateProduct = async (id: number, updateData: UpdateProductData): 
     }
 
     fields.push(`updated_at = CURRENT_TIMESTAMP`);
-    values.push(id);
+    values.push(id, ownerId);
+
+    // Only a confirmed listing fee may move an ad out of 'pending_payment'.
+    const statusGuard = updateData.status !== undefined ? ` AND status <> 'pending_payment'` : '';
 
     const query = `
       UPDATE products
       SET ${fields.join(', ')}
-      WHERE id = $${paramCount}
+      WHERE id = $${paramCount} AND student_id = $${paramCount + 1}${statusGuard}
       RETURNING *
     `;
 
@@ -1087,10 +1099,40 @@ export const getSellerProductsGrouped = async (student_id: string): Promise<Sell
     ORDER BY o.created_at DESC
   `;
 
-    const [availableResult, pendingResult, soldResult] = await Promise.all([
+    // Ads saved beyond the free quota, waiting for their listing fee
+    const awaitingPaymentQuery = `
+      SELECT
+        p.*,
+        h.full_name as hall_name,
+        COALESCE(
+          JSON_AGG(
+            JSON_BUILD_OBJECT(
+              'id', pi.id,
+              'product_id', pi.product_id,
+              'image_url', pi.image_url,
+              'thumbnail_url', pi.thumbnail_url,
+              'is_primary', pi.is_primary,
+              'upload_order', pi.upload_order,
+              'file_size', pi.file_size,
+              'storage_path', pi.storage_path,
+              'created_at', pi.created_at
+            )
+          ) FILTER (WHERE pi.id IS NOT NULL),
+          '[]'
+        ) as images
+      FROM products p
+      LEFT JOIN university_halls h ON p.hall_id = h.id
+      LEFT JOIN product_images pi ON p.id = pi.product_id
+      WHERE p.student_id = $1 AND p.status = 'pending_payment'
+      GROUP BY p.id, h.full_name
+      ORDER BY p.created_at DESC
+    `;
+
+    const [availableResult, pendingResult, soldResult, awaitingPaymentResult] = await Promise.all([
       pool.query(availableQuery, [student_id]),
       pool.query(pendingQuery, [student_id]),
-      pool.query(soldQuery, [student_id])
+      pool.query(soldQuery, [student_id]),
+      pool.query(awaitingPaymentQuery, [student_id])
     ]);
 
     const available = availableResult.rows.map(row => ({
@@ -1122,7 +1164,12 @@ export const getSellerProductsGrouped = async (student_id: string): Promise<Sell
       images: Array.isArray(row.images) ? row.images : []
     }));
 
-    return { available, pending, sold };
+    const awaiting_payment = awaitingPaymentResult.rows.map(row => ({
+      ...row,
+      images: Array.isArray(row.images) ? row.images : []
+    }));
+
+    return { available, pending, sold, awaiting_payment };
   } catch (error) {
     console.error('Database error in getSellerProductsGrouped:', error);
     throw error;

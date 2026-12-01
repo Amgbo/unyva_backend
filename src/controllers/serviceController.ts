@@ -37,6 +37,10 @@ import {
 import imagekit, { shouldUseImageKit } from '../config/imagekit.js';
 import { getLocalUrl, deleteLocalFile } from '../config/multer.js';
 import { ReviewModel } from '../models/reviewModel.js';
+import { getQuota, hasFreeSlot, recordFreeClaim } from '../services/listingFeeService.js';
+
+// 'pending_payment' is deliberately absent: only a confirmed listing fee may change it.
+const SELLER_SETTABLE_SERVICE_STATUSES: string[] = ['available', 'reserved', 'archived'];
 
 // GET: Single service by ID
 export const getService = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
@@ -54,7 +58,9 @@ export const getService = async (req: Request<{ id: string }>, res: Response): P
 
     const service = await getServiceById(serviceId);
 
-    if (!service) {
+    // Unpaid ads are only visible to their owner.
+    const viewerId = (req as AuthRequest).user?.student_id;
+    if (!service || (service.status === 'pending_payment' && String(service.student_id) !== String(viewerId))) {
       res.status(404).json({
         success: false,
         error: 'Service not found'
@@ -97,7 +103,8 @@ export const getMyServices = async (req: AuthRequest, res: Response): Promise<vo
       counts: {
         available: grouped.available.length,
         pending: grouped.pending.length,
-        booked: grouped.booked.length
+        booked: grouped.booked.length,
+        awaiting_payment: grouped.awaiting_payment.length
       },
       ...grouped
     });
@@ -239,12 +246,37 @@ export const createNewService = async (req: AuthRequest, res: Response): Promise
       return;
     }
 
-  const service = await createService(serviceData);
+    const client = await pool.connect();
+    let service;
+    let isFree: boolean;
+    try {
+      await client.query('BEGIN');
+      isFree = await hasFreeSlot(client, studentId);
+      service = await createService(serviceData, client, isFree ? 'available' : 'pending_payment');
+      if (isFree) {
+        await recordFreeClaim(client, studentId, 'service', service.id);
+      }
+      await client.query('COMMIT');
+    } catch (txError) {
+      await client.query('ROLLBACK');
+      throw txError;
+    } finally {
+      client.release();
+    }
+
+    const quota = await getQuota(studentId);
 
     res.status(201).json({
       success: true,
-      message: 'Service created successfully',
-      service
+      message: isFree
+        ? 'Service created successfully'
+        : 'Service saved. Pay the listing fee to publish it.',
+      service,
+      payment_required: !isFree,
+      listing_fee: isFree
+        ? undefined
+        : { listing_type: 'service', listing_id: service.id, amount_pesewas: quota.fee_pesewas },
+      quota
     });
   } catch (error) {
     console.error('❌ Error creating service:', error);
@@ -326,7 +358,30 @@ export const updateExistingService = async (req: AuthRequest, res: Response): Pr
       updateData.image_urls = [...bodyUrls, ...uploadedUrls];
     }
 
-    const updatedService = await updateService(serviceId, updateData);
+    if (updateData.status !== undefined) {
+      if (!SELLER_SETTABLE_SERVICE_STATUSES.includes(updateData.status)) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid status',
+          allowed: SELLER_SETTABLE_SERVICE_STATUSES
+        });
+        return;
+      }
+
+      const current = await pool.query(
+        'SELECT status FROM services WHERE id = $1 AND student_id = $2',
+        [serviceId, studentId]
+      );
+      if (current.rows[0]?.status === 'pending_payment') {
+        res.status(402).json({
+          success: false,
+          error: 'Pay the listing fee to publish this ad'
+        });
+        return;
+      }
+    }
+
+    const updatedService = await updateService(serviceId, studentId, updateData);
 
     if (!updatedService) {
       res.status(404).json({
