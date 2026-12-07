@@ -28,7 +28,11 @@ import openProductRoutes from './routes/openProductRoutes.js';
 import hotspotRoutes from './routes/hotspotRoutes.js';
 import { isHotspotEnabled } from './config/features.js';
 import { hotspotFeatureGuard } from './middleware/hotspotFeatureGuard.js';
+import { startCoverageJob, stopCoverageJob } from './services/hotspot/coverageJob.js';
+import { startAsnDatabaseUpdates, stopAsnDatabaseUpdates } from './services/hotspot/asnDatabase.js';
+import { reloadAsnReader } from './services/hotspot/asnLookup.js';
 import { deleteAccountRouter } from './routes/deleteAccountRoutes.js';
+import { websiteMessageRouter } from './routes/websiteMessageRoutes.js';
 import messageRoutes from './routes/messageRoutes.js';
 import behaviorRoutes from './routes/behaviorRoutes.js';
 import recommendationRoutes from './routes/recommendationRoutes.js';
@@ -168,6 +172,7 @@ app.use('/api/campus-today', campusTodayRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api', openProductRoutes);
 app.use('/api', deleteAccountRouter);
+app.use('/api', websiteMessageRouter); // POST /api/contact (company website forms)
 app.use('/api/messages', messageRoutes);
 app.use('/api/behavior', behaviorRoutes);
 app.use('/api/recommendations', recommendationRoutes);
@@ -259,6 +264,13 @@ app.use(errorSanitizer);
           console.error('Error in notification cleanup job:', error);
         }
       }, 24 * 60 * 60 * 1000); // Run daily
+
+      // Rebuild the Hotspot coverage map every few minutes (only when enabled).
+      if (isHotspotEnabled()) {
+        startCoverageJob();
+        // Download / refresh the DB-IP ASN database used to detect iPhone carriers.
+        startAsnDatabaseUpdates(reloadAsnReader);
+      }
     });
   } catch (error) {
     console.error('❌ Failed to start server:', error);
@@ -279,6 +291,8 @@ const shutdown = async (signal: 'SIGTERM' | 'SIGINT') => {
     clearInterval(notificationCleanupInterval);
     notificationCleanupInterval = null;
   }
+  stopCoverageJob();
+  stopAsnDatabaseUpdates();
 
   if (!server) {
     await pool.end();

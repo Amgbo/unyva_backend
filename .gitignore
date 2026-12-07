@@ -93,3 +93,8 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+
+# Hotspot: DB-IP ASN database, downloaded by the server at start-up
+data/*.mmdb
+data/*.mmdb.json
+data/*.mmdb.download

@@ -5,6 +5,10 @@ import {
   generateDeliveryCodes,
   revokeDeliveryCode
 } from '../controllers/adminController.js';
+import {
+  listWebsiteMessagesAdmin,
+  updateWebsiteMessageStatusAdmin,
+} from '../controllers/websiteMessageController.js';
 
 const router = Router();
 
@@ -21,5 +25,13 @@ router.post('/delivery-codes/generate', generateDeliveryCodes);
 
 // DELETE /api/admin/delivery-codes/:code - Revoke a delivery code
 router.delete('/delivery-codes/:code', revokeDeliveryCode);
+
+// Website contact-form messages (from the company website, unyva_website)
+
+// GET /api/admin/website-messages - All messages, newest first
+router.get('/website-messages', listWebsiteMessagesAdmin);
+
+// PUT /api/admin/website-messages/:id/status - Mark as new / read / replied / archived
+router.put('/website-messages/:id/status', updateWebsiteMessageStatusAdmin);
 
 export { router as adminRouter };

@@ -52,13 +52,15 @@ export const createRateLimiter = (options: RateLimitOptions) => {
   };
 };
 
+// Keys are prefixed because every limiter shares one store; an unprefixed IP
+// key would share its count with other limiters keyed by IP.
 export const hotspotLimiter = createRateLimiter({
   windowMs: 60_000,
-  max: 60,
+  max: 120,
   message: 'Too many hotspot requests, please slow down.',
   keyGenerator: (req) => {
     const anyReq: any = req;
-    return anyReq?.student?.student_id || anyReq?.user?.student_id || req.ip || 'unknown';
+    return `hotspot:${anyReq?.student?.student_id || anyReq?.user?.student_id || req.ip || 'unknown'}`;
   },
 });
 

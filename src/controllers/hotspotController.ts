@@ -4,25 +4,29 @@ import {
   BuildingModel,
   FloorModel,
   RoomModel,
-  CarrierModel,
   DeviceProfileModel,
   MeasurementModel,
-  SpeedTestModel,
-  CoverageSummaryModel,
-  HeatmapTileModel,
   ConfigurationModel,
-  type Measurement,
-  type SpeedTest
 } from '../models/hotspotModels.js';
-import { aggregationQueue } from '../services/aggregationQueue.js';
-import { aggregationService } from '../services/aggregationService.js';
-import { resolveLocation } from '../services/locationResolutionService.js';
-
-// Ingestion options: when true, the measurement upload path resolves each
-// GPS point to a PostGIS building/room and stores the resolved IDs on the
-// hotspot_measurements row. This enables building/room analytics while still
-// keeping the nearby recommendation engine GPS-first.
-const ENABLE_POSTGIS_RESOLUTION = true;
+import { hotspotConfig } from '../config/hotspotConfig.js';
+import {
+  validateMeasurement,
+  RETRYABLE_REASONS,
+  type RejectReason,
+  type SpeedTestDiscardReason,
+} from '../services/hotspot/measurementValidation.js';
+import {
+  findActiveCarrierById,
+  findCarrierByAsn,
+  findCarrierByMccMnc,
+  getActiveCarriers,
+  recordAsnObservation,
+  type CarrierRecord,
+} from '../services/hotspot/carrierResolver.js';
+import { lookupAsn } from '../services/hotspot/asnLookup.js';
+import { getCarrierAreaSummaries, getMapCells, getNearbySpots } from '../services/hotspot/coverageService.js';
+import { compareSpots, overallScore, performanceScore, pickRecommended } from '../services/hotspot/scoring.js';
+import { lookupPlace, placeAttributions } from '../services/hotspot/placeCatalog.js';
 
 const normalizeIdentifier = (value: string): string => {
   const raw = String(value || '').trim();
@@ -34,852 +38,587 @@ const normalizeIdentifier = (value: string): string => {
   }
 };
 
-/**
- * Devices (especially iOS) may not report raw dBm. When signal_strength is
- * missing, derive an approximate dBm from signal_quality so measurements can
- * still be stored and aggregated.
- */
-const resolveSignalStrength = (
-  signalStrength: number | null | undefined,
-  signalQuality: number | null | undefined
-): number | null => {
-  if (signalStrength != null && Number.isFinite(signalStrength)) {
-    return signalStrength;
-  }
-
-  if (signalQuality == null || !Number.isFinite(signalQuality)) {
-    return null;
-  }
-
-  const clampedQuality = Math.max(0, Math.min(100, signalQuality));
-  return Math.round(-120 + (clampedQuality / 100) * 70);
+const sendError = (res: Response, status: number, error: string, extra: Record<string, unknown> = {}) => {
+  res.status(status).json({ success: false, error, ...extra });
 };
 
-// ==================== CONFIGURATION ENDPOINTS ====================
+const toNumber = (value: unknown): number | null => {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+};
 
-// GET /api/hotspot/config - Get public configuration
+const publicCarrier = (c: CarrierRecord) => ({
+  id: c.id,
+  name: c.name,
+  country_code: c.country_code,
+  network_code: c.network_code,
+  mcc_mnc: c.mcc_mnc,
+  display_color: c.display_color,
+  is_active: c.is_active,
+});
+
+async function carrierNameMap(): Promise<Map<number, { name: string; color: string }>> {
+  const carriers = await getActiveCarriers();
+  return new Map(carriers.map((c) => [c.id, { name: c.name, color: c.display_color }]));
+}
+
+/**
+ * Reads carrier_id / all_carriers from a query. Carrier-specific data is the
+ * default: every carrier is returned only when all_carriers=true is explicit.
+ */
+async function parseCarrierScope(
+  query: Request['query'],
+  res: Response
+): Promise<{ carrier: CarrierRecord | null } | null> {
+  if (query.carrier_id !== undefined) {
+    const id = toNumber(query.carrier_id);
+    if (id == null || !Number.isInteger(id) || id <= 0) {
+      sendError(res, 400, 'carrier_id must be a positive integer');
+      return null;
+    }
+    const carrier = await findActiveCarrierById(id);
+    if (!carrier) {
+      sendError(res, 400, `Carrier ${id} does not exist or is inactive`, { code: 'INVALID_CARRIER' });
+      return null;
+    }
+    return { carrier };
+  }
+  if (query.all_carriers === 'true') return { carrier: null };
+
+  sendError(res, 400, 'carrier_id is required (pass all_carriers=true to include every carrier)', {
+    code: 'CARRIER_REQUIRED',
+  });
+  return null;
+}
+
+// ==================== CONFIGURATION ====================
+
+// GET /api/hotspot/config
 export const getPublicConfig = async (_req: Request, res: Response): Promise<void> => {
   try {
     const configs = await ConfigurationModel.getAll(true);
     const publicConfig: Record<string, any> = {};
-    
     for (const config of configs) {
       publicConfig[config.config_key] = config.config_value.value;
     }
-
-    res.status(200).json({
-      success: true,
-      config: publicConfig
-    });
+    res.status(200).json({ success: true, config: publicConfig });
   } catch (err: any) {
     console.error('❌ Get Public Config Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch configuration',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch configuration');
   }
 };
 
-// ==================== CAMPUS ENDPOINTS ====================
+// ==================== CAMPUS STRUCTURE ====================
 
-// GET /api/hotspot/campuses - Get all campuses
+// GET /api/hotspot/campuses
 export const getCampuses = async (_req: Request, res: Response): Promise<void> => {
   try {
     const campuses = await CampusModel.findAll(true);
-    
-    res.status(200).json({
-      success: true,
-      campuses
-    });
+    res.status(200).json({ success: true, campuses });
   } catch (err: any) {
     console.error('❌ Get Campuses Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch campuses',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch campuses');
   }
 };
 
-// GET /api/hotspot/campuses/:code - Get campus by code
+// GET /api/hotspot/campuses/:code
 export const getCampusByCode = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { code } = req.params;
-    const campus = await CampusModel.findByCodeOrId(normalizeIdentifier(code));
-    
+    const campus = await CampusModel.findByCodeOrId(normalizeIdentifier(String(req.params.code)));
     if (!campus) {
-      res.status(404).json({
-        success: false,
-        error: 'Campus not found'
-      });
+      sendError(res, 404, 'Campus not found');
       return;
     }
-
-    res.status(200).json({
-      success: true,
-      campus
-    });
+    res.status(200).json({ success: true, campus });
   } catch (err: any) {
     console.error('❌ Get Campus By Code Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch campus',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch campus');
   }
 };
 
-// ==================== BUILDING ENDPOINTS ====================
-
-// GET /api/hotspot/campuses/:campusCode/buildings - Get buildings by campus
+// GET /api/hotspot/campuses/:campusCode/buildings
 export const getBuildingsByCampus = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { campusCode } = req.params;
-    const campus = await CampusModel.findByCodeOrId(normalizeIdentifier(campusCode));
-    
+    const campus = await CampusModel.findByCodeOrId(normalizeIdentifier(String(req.params.campusCode)));
     if (!campus || !campus.id) {
-      res.status(404).json({
-        success: false,
-        error: 'Campus not found'
-      });
+      sendError(res, 404, 'Campus not found');
       return;
     }
-
     const buildings = await BuildingModel.findByCampus(campus.id, true);
-    
-    res.status(200).json({
-      success: true,
-      buildings
-    });
+    res.status(200).json({ success: true, buildings });
   } catch (err: any) {
     console.error('❌ Get Buildings By Campus Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch buildings',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch buildings');
   }
 };
 
-// GET /api/hotspot/buildings/:buildingId/floors - Get floors by building
+// GET /api/hotspot/buildings/:buildingId/floors
 export const getFloorsByBuilding = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { buildingId } = req.params;
-    const floors = await FloorModel.findByBuilding(parseInt(buildingId), true);
-    
-    res.status(200).json({
-      success: true,
-      floors
-    });
+    const buildingId = toNumber(req.params.buildingId);
+    if (buildingId == null) {
+      sendError(res, 400, 'buildingId must be a number');
+      return;
+    }
+    const floors = await FloorModel.findByBuilding(buildingId, true);
+    res.status(200).json({ success: true, floors });
   } catch (err: any) {
     console.error('❌ Get Floors By Building Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch floors',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch floors');
   }
 };
 
-// GET /api/hotspot/floors/:floorId/rooms - Get rooms by floor
+// GET /api/hotspot/floors/:floorId/rooms
 export const getRoomsByFloor = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { floorId } = req.params;
-    const rooms = await RoomModel.findByFloor(parseInt(floorId), true);
-    
-    res.status(200).json({
-      success: true,
-      rooms
-    });
+    const floorId = toNumber(req.params.floorId);
+    if (floorId == null) {
+      sendError(res, 400, 'floorId must be a number');
+      return;
+    }
+    const rooms = await RoomModel.findByFloor(floorId, true);
+    res.status(200).json({ success: true, rooms });
   } catch (err: any) {
     console.error('❌ Get Rooms By Floor Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch rooms',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch rooms');
   }
 };
 
-// ==================== CARRIER ENDPOINTS ====================
+// ==================== CARRIERS ====================
 
-// GET /api/hotspot/carriers - Get all active carriers
+// GET /api/hotspot/carriers
 export const getCarriers = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const carriers = await CarrierModel.findAll(true);
-    
-    res.status(200).json({
-      success: true,
-      carriers
-    });
+    const carriers = await getActiveCarriers();
+    res.status(200).json({ success: true, carriers: carriers.map(publicCarrier) });
   } catch (err: any) {
     console.error('❌ Get Carriers Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch carriers',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch carriers');
   }
 };
 
-// ==================== MEASUREMENT ENDPOINTS ====================
+/**
+ * GET /api/hotspot/carrier/detect
+ * Detects the carrier from the caller's IP address. Only meaningful when the
+ * phone is on mobile data; iPhones use it because iOS hides the SIM carrier.
+ */
+export const detectCarrier = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const lookup = await lookupAsn(req.ip);
+    if (lookup.asn == null) {
+      res.status(200).json({ success: true, carrier: null, reason: lookup.reason });
+      return;
+    }
 
-// POST /api/hotspot/measurements - Submit network measurements (batch)
+    const match = await findCarrierByAsn(lookup.asn);
+    if (!match) {
+      res.status(200).json({
+        success: true,
+        carrier: null,
+        reason: 'unknown_network',
+        asn: lookup.asn,
+        network_name: lookup.organization,
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      carrier: publicCarrier(match.carrier),
+      source: 'ip_asn',
+      mapping: match.source,
+      asn: lookup.asn,
+      network_name: lookup.organization,
+    });
+  } catch (err: any) {
+    console.error('❌ Detect Carrier Error:', err);
+    sendError(res, 500, 'Failed to detect carrier');
+  }
+};
+
+// ==================== MEASUREMENTS ====================
+
+interface AcceptedItem {
+  idempotency_key: string;
+  id: number;
+  duplicate: boolean;
+  carrier_id: number;
+  signal_quality: number | null;
+  /** 0–100 from the saved speed test (download and latency); null without one. */
+  performance_score: number | null;
+  /** Signal and performance combined, scored the same way as coverage spots. */
+  overall_score: number | null;
+  speed_test_saved: boolean;
+  speed_test_discarded: SpeedTestDiscardReason | null;
+}
+
+interface RejectedItem {
+  idempotency_key: string | null;
+  reason: RejectReason;
+  retryable: boolean;
+}
+
+/**
+ * POST /api/hotspot/measurements
+ *
+ * Body (schema_version 2):
+ *   { schema_version: 2, upload_connection_type, device_profile, measurements: [...] }
+ * Each item is validated on its own. The response lists accepted and rejected
+ * items so the app removes what was stored or can never be stored, and keeps
+ * only retryable items.
+ */
 export const submitMeasurements = async (req: any, res: Response): Promise<void> => {
   try {
-    const studentId = req.user?.student_id;
-    
+    const studentId: string | undefined = req.user?.student_id;
     if (!studentId) {
-      res.status(401).json({
-        success: false,
-        error: 'Authentication required'
+      sendError(res, 401, 'Authentication required');
+      return;
+    }
+
+    const body = req.body ?? {};
+    if (body.schema_version !== 2) {
+      sendError(res, 426, 'This version of the app is out of date. Please update to submit network readings.', {
+        code: 'OUTDATED_CLIENT',
       });
       return;
     }
 
-    const { measurements, device_profile } = req.body;
-
-    if (!measurements || !Array.isArray(measurements) || measurements.length === 0) {
-      res.status(400).json({
-        success: false,
-        error: 'Measurements array is required'
-      });
+    const items: unknown[] = Array.isArray(body.measurements) ? body.measurements : [];
+    if (items.length === 0 || items.length > hotspotConfig.validation.maxBatchSize) {
+      sendError(res, 400, `measurements must contain 1 to ${hotspotConfig.validation.maxBatchSize} items`);
       return;
     }
 
-    // Find or create device profile
+    const device = body.device_profile ?? {};
+    const platform = typeof device.platform === 'string' ? device.platform.slice(0, 10) : null;
     const deviceProfile = await DeviceProfileModel.findOrCreate({
-      platform: device_profile?.platform || 'unknown',
-      manufacturer: device_profile?.manufacturer || null,
-      model: device_profile?.model || null,
-      os_version: device_profile?.os_version || null,
-      app_version: device_profile?.app_version || null,
-      capabilities: device_profile?.capabilities || {}
+      platform: device.platform,
+      manufacturer: device.manufacturer,
+      model: device.model,
+      os_version: device.os_version,
+      app_version: device.app_version,
+      capabilities: {},
     });
 
-    const createdMeasurements: Measurement[] = [];
-    const seenIdempotencyKeys = new Set<string>();
+    const usage = await MeasurementModel.countRecentForUser(studentId);
+    let measurementsUsed = usage.measurements;
+    let speedTestsUsed = usage.speedTests;
 
-    // Pre-fetch active carriers to validate submitted carrier_ids
-    const activeCarriers = await CarrierModel.findAll(true);
-    const validCarrierIds = new Set(activeCarriers.map(c => c.id));
+    // ASN of this request, used to learn which network belongs to which
+    // carrier from Android uploads sent over mobile data.
+    const uploadedOverCellular = body.upload_connection_type === 'cellular';
+    const requestAsn = uploadedOverCellular ? await lookupAsn(req.ip) : null;
 
-    // Upload path must never call Google per measurement.
-    for (const measurement of measurements) {
-      const resolvedSignalStrength = resolveSignalStrength(
-        measurement.signal_strength,
-        measurement.signal_quality
-      );
+    const now = new Date();
+    const accepted: AcceptedItem[] = [];
+    const rejected: RejectedItem[] = [];
+    const rejectItem = (key: string | null, reason: RejectReason) =>
+      rejected.push({ idempotency_key: key, reason, retryable: RETRYABLE_REASONS.has(reason) });
 
-      // Validate required carrier ID against database
-      if (!measurement.carrier_id || !validCarrierIds.has(Number(measurement.carrier_id))) {
-        console.warn(`[SubmitMeasurement] Rejected invalid or inactive carrier_id: ${measurement.carrier_id}`);
-        continue; // Skip measurements with invalid/missing carrier
+    for (const item of items) {
+      const outcome = validateMeasurement(item, now);
+      if (!outcome.ok) {
+        rejectItem(outcome.idempotencyKey, outcome.reason);
+        continue;
       }
+      const m = outcome.value;
 
-      // Validate required signal fields
-      if (
-        resolvedSignalStrength == null ||
-        measurement.signal_quality == null ||
-        !measurement.network_type
-      ) {
+      const carrier =
+        m.carrierSource === 'sim'
+          ? await findCarrierByMccMnc(m.mccMnc!)
+          : await findActiveCarrierById(m.claimedCarrierId!);
+      if (!carrier) {
+        rejectItem(m.idempotencyKey, m.carrierSource === 'sim' ? 'unknown_carrier_code' : 'invalid_carrier_id');
         continue;
       }
 
-      // Validate signal strength range (-120 to -50)
-      if (resolvedSignalStrength < -120 || resolvedSignalStrength > -50) {
+      if (measurementsUsed >= hotspotConfig.quotas.measurementsPerHour) {
+        rejectItem(m.idempotencyKey, 'rate_limited');
         continue;
       }
 
-      // Validate signal quality range (0 to 100)
-      if (measurement.signal_quality < 0 || measurement.signal_quality > 100) {
-        continue;
-      }
-
-      // Validate network type
-      if (!['2G', '3G', '4G', '5G', 'LTE'].includes(measurement.network_type)) {
-        continue;
-      }
-
-      // GPS validation: latitude (-90 to 90), longitude (-180 to 180)
-      const latN = Number(measurement.latitude);
-      const lngN = Number(measurement.longitude);
-      if (!Number.isFinite(latN) || !Number.isFinite(lngN) || latN < -90 || latN > 90 || lngN < -180 || lngN > 180) {
-        continue;
-      }
-
-      // Accuracy validation: reject poor accuracy (> 100m or negative/zero)
-      const accuracyN = measurement.accuracy != null ? Number(measurement.accuracy) : null;
-      if (accuracyN != null && (accuracyN > 100 || accuracyN <= 0)) {
-        console.warn(`[SubmitMeasurement] Rejected measurement with poor GPS accuracy: ${accuracyN}m`);
-        continue;
+      let speedTest = m.speedTest;
+      let speedTestDiscarded = m.speedTestDiscarded;
+      if (speedTest && speedTestsUsed >= hotspotConfig.quotas.speedTestsPerHour) {
+        speedTest = null;
+        speedTestDiscarded = 'quota_exceeded';
+        if (m.signalQuality == null) {
+          rejectItem(m.idempotencyKey, 'rate_limited');
+          continue;
+        }
       }
 
       try {
-        const idempotencyKey = measurement.idempotency_key || `${studentId}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-        if (seenIdempotencyKeys.has(idempotencyKey)) {
-          continue;
+        const saved = await MeasurementModel.insertWithSpeedTest(
+          {
+            userId: studentId,
+            carrierId: carrier.id,
+            deviceProfileId: Number(deviceProfile.id),
+            latitude: m.latitude,
+            longitude: m.longitude,
+            accuracyM: m.accuracyM,
+            measuredAt: m.measuredAt,
+            signalDbm: m.signalDbm,
+            signalQuality: m.signalQuality,
+            signalLevel: m.signalLevel,
+            radioTechnology: m.radioTechnology,
+            networkType: m.networkType,
+            connectionType: m.connectionType,
+            carrierSource: m.carrierSource,
+            mccMnc: m.mccMnc,
+            platform,
+            idempotencyKey: m.idempotencyKey,
+          },
+          speedTest ? { ...speedTest, testedAt: m.measuredAt } : null
+        );
+
+        if (!saved.duplicate) {
+          measurementsUsed++;
+          if (saved.speedTestSaved) speedTestsUsed++;
         }
-        seenIdempotencyKeys.add(idempotencyKey);
 
-        let resolvedBuildingId: number | null = null;
-        let resolvedRoomId: number | null = null;
-        let placeName: string | null = null;
-        let formattedAddress: string | null = null;
-        let googlePlaceId: string | null = null;
+        const performance =
+          speedTest && saved.speedTestSaved ? performanceScore(speedTest.downloadMbps, speedTest.latencyMs) : null;
 
-        if (ENABLE_POSTGIS_RESOLUTION) {
-          try {
-            const resolved = await resolveLocation(latN, lngN);
-            resolvedBuildingId = resolved.building_id;
-            resolvedRoomId = resolved.room_id;
-            placeName = resolved.place_name;
-            formattedAddress = resolved.formatted_address;
-            googlePlaceId = resolved.google_place_id;
-          } catch (resolveError) {
-            console.warn('[Hotspot] PostGIS resolution failed for upload:', resolveError);
-          }
-        }
-
-        const created = await MeasurementModel.create({
-          user_id: studentId,
-          carrier_id: Number(measurement.carrier_id),
-          device_profile_id: deviceProfile.id!,
-          room_id: resolvedRoomId,
-          building_id: resolvedBuildingId,
-          latitude: latN,
-          longitude: lngN,
-          signal_strength: resolvedSignalStrength,
-          signal_quality: measurement.signal_quality,
-          network_type: measurement.network_type as '2G' | '3G' | '4G' | '5G' | 'LTE',
-          measurement_timestamp: new Date(measurement.measurement_timestamp || Date.now()),
-          accuracy: accuracyN,
-          upload_status: 'uploaded',
-          idempotency_key: idempotencyKey,
-          place_name: placeName,
-          formatted_address: formattedAddress,
-          google_place_id: googlePlaceId
+        accepted.push({
+          idempotency_key: m.idempotencyKey,
+          id: saved.id,
+          duplicate: saved.duplicate,
+          carrier_id: carrier.id,
+          signal_quality: m.signalQuality,
+          performance_score: performance,
+          overall_score: overallScore(m.signalQuality, performance),
+          speed_test_saved: saved.speedTestSaved,
+          speed_test_discarded: speedTestDiscarded,
         });
 
-        createdMeasurements.push(created);
-      } catch (measurementError: any) {
-        if (measurementError?.code === '23505') {
-          console.warn('Duplicate measurement idempotency key, skipping:', measurementError?.detail);
-          continue;
+        const recentEnough = now.getTime() - m.measuredAt.getTime() < 5 * 60_000;
+        if (
+          !saved.duplicate &&
+          m.carrierSource === 'sim' &&
+          m.connectionType === 'cellular' &&
+          recentEnough &&
+          requestAsn?.asn != null
+        ) {
+          recordAsnObservation(requestAsn.asn, carrier.id).catch((err) =>
+            console.warn('[Hotspot] Could not record ASN observation:', err?.message ?? err)
+          );
         }
-        console.warn('Failed to create individual measurement:', measurementError);
+      } catch (err: any) {
+        console.error('[Hotspot] Failed to store measurement:', err?.message ?? err);
+        rejectItem(m.idempotencyKey, 'server_error');
       }
     }
 
-    console.log(`✅ Submitted ${createdMeasurements.length} measurements`);
-
-    if (createdMeasurements.length > 0) {
-      aggregationService.aggregateAll().then(async () => {
-        try {
-          const diag = await (await import('../db.js')).pool.query(
-            `
-              SELECT
-                COUNT(*)::int AS total,
-                SUM(CASE WHEN average_latitude IS NOT NULL AND average_longitude IS NOT NULL THEN 1 ELSE 0 END)::int AS with_centroid,
-                SUM(CASE WHEN measurement_count > 0 THEN 1 ELSE 0 END)::int AS with_measurements
-              FROM hotspot_coverage_summary
-              WHERE carrier_id = ANY($1)
-            `,
-            [Array.from(new Set(createdMeasurements.map(m => m.carrier_id)))]
-          );
-          console.log('[Hotspot] Aggregation diagnostics coverage_summary:', diag.rows[0]);
-        } catch (e) {
-          console.warn('[Hotspot] Aggregation diagnostics failed:', e);
-        }
-      }).catch(err => {
-        console.error('[Hotspot] Immediate aggregation failed:', err);
-      });
-      aggregationQueue.add({
-        buildingId: 0,
-        timestamp: Date.now(),
-        source: 'measurement_upload',
-      });
+    if (rejected.length > 0) {
+      const reasons = rejected.reduce<Record<string, number>>((acc, r) => {
+        acc[r.reason] = (acc[r.reason] ?? 0) + 1;
+        return acc;
+      }, {});
+      console.warn(`[Hotspot] ${rejected.length}/${items.length} measurements rejected`, reasons);
     }
 
-    res.status(201).json({
-      success: true,
-      message: `Successfully uploaded ${createdMeasurements.length} measurements`,
-      count: createdMeasurements.length,
-      measurement_ids: createdMeasurements.map(m => m.id),
-    });
+    res.status(200).json({ success: true, accepted, rejected });
   } catch (err: any) {
     console.error('❌ Submit Measurements Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to submit measurements',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to submit measurements');
   }
 };
 
-// GET /api/hotspot/measurements - Get user's measurements with pagination
+// GET /api/hotspot/measurements (the signed-in user's own readings)
 export const getMeasurements = async (req: any, res: Response): Promise<void> => {
   try {
     const studentId = req.user?.student_id;
-    
     if (!studentId) {
-      res.status(401).json({
-        success: false,
-        error: 'Authentication required'
-      });
+      sendError(res, 401, 'Authentication required');
       return;
     }
-
-    const { limit = 100, offset = 0, carrier_id, building_id } = req.query;
-
     const measurements = await MeasurementModel.findByUser(studentId, {
-      limit: Number(limit),
-      offset: Number(offset),
-      carrierId: carrier_id ? Number(carrier_id) : undefined,
-      buildingId: building_id ? Number(building_id) : undefined
+      limit: toNumber(req.query.limit) ?? 50,
+      offset: toNumber(req.query.offset) ?? 0,
+      carrierId: toNumber(req.query.carrier_id) ?? undefined,
     });
-
-    res.status(200).json({
-      success: true,
-      measurements,
-      count: measurements.length
-    });
+    res.status(200).json({ success: true, measurements, count: measurements.length });
   } catch (err: any) {
     console.error('❌ Get Measurements Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch measurements',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch measurements');
   }
 };
 
-// ==================== SPEED TEST ENDPOINTS ====================
+// ==================== COVERAGE ====================
 
-// POST /api/hotspot/speed-tests - Submit speed test result
-export const submitSpeedTest = async (req: any, res: Response): Promise<void> => {
+/**
+ * GET /api/hotspot/nearby?latitude&longitude&carrier_id[&radius_m][&accuracy_m]
+ * Live coverage around the phone for one carrier, ranked, with a recommended
+ * spot when one is good enough. all_carriers=true drops the carrier filter.
+ */
+export const getNearbyCoverage = async (req: Request, res: Response): Promise<void> => {
   try {
-    const studentId = req.user?.student_id;
-    
-    if (!studentId) {
-      res.status(401).json({
-        success: false,
-        error: 'Authentication required'
-      });
+    const latitude = toNumber(req.query.latitude);
+    const longitude = toNumber(req.query.longitude);
+    if (latitude == null || longitude == null || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+      sendError(res, 400, 'latitude (-90 to 90) and longitude (-180 to 180) are required');
       return;
     }
 
-    const { measurement_id, download_speed, upload_speed, latency, jitter, packet_loss, server_identifier } = req.body;
-
-    if (!measurement_id || download_speed === undefined || upload_speed === undefined || latency === undefined) {
-      res.status(400).json({
-        success: false,
-        error: 'measurement_id, download_speed, upload_speed, and latency are required'
-      });
-      return;
-    }
-
-    const measurement = await MeasurementModel.findById(measurement_id);
-    
-    if (!measurement) {
-      res.status(404).json({
-        success: false,
-        error: 'Measurement not found'
-      });
-      return;
-    }
-
-    if (measurement.user_id !== studentId) {
-      res.status(403).json({
-        success: false,
-        error: 'You can only submit speed tests for your own measurements'
-      });
-      return;
-    }
-
-    const existingSpeedTest = await SpeedTestModel.findByMeasurement(measurement_id);
-    
-    if (existingSpeedTest) {
-      res.status(409).json({
-        success: false,
-        error: 'Speed test already exists for this measurement'
-      });
-      return;
-    }
-
-    if (download_speed < 0 || upload_speed < 0 || latency < 0) {
-      res.status(400).json({
-        success: false,
-        error: 'Speed test values must be non-negative'
-      });
-      return;
-    }
-
-    const speedTest: SpeedTest = {
-      measurement_id,
-      download_speed,
-      upload_speed,
-      latency,
-      jitter: jitter || undefined,
-      packet_loss: packet_loss || 0,
-      server_identifier: server_identifier || undefined,
-      tested_at: new Date()
-    };
-
-    const created = await SpeedTestModel.create(speedTest);
-
-    console.log(`✅ Speed test submitted: ${created.download_speed}Mbps down, ${created.upload_speed}Mbps up`);
-
-    res.status(201).json({
-      success: true,
-      message: 'Speed test submitted successfully',
-      speed_test: created
-    });
-  } catch (err: any) {
-    console.error('❌ Submit Speed Test Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to submit speed test',
-      message: err.message
-    });
-  }
-};
-
-// ==================== COVERAGE ENDPOINTS ====================
-
-// GET /api/hotspot/coverage/buildings/:buildingId - Get coverage summary for a building
-export const getBuildingCoverage = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { buildingId } = req.params;
-    const { carrier_id } = req.query;
-
-    const summaries = await CoverageSummaryModel.findByBuilding(
-      parseInt(buildingId),
-      carrier_id ? Number(carrier_id) : undefined
-    );
-
-    res.status(200).json({
-      success: true,
-      coverage: summaries
-    });
-  } catch (err: any) {
-    console.error('❌ Get Building Coverage Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch building coverage',
-      message: err.message
-    });
-  }
-};
-
-// GET /api/hotspot/coverage/rooms/:roomId - Get coverage summary for a room
-export const getRoomCoverage = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { roomId } = req.params;
-    const { carrier_id } = req.query;
-
-    const summaries = await CoverageSummaryModel.findByRoom(
-      parseInt(roomId),
-      carrier_id ? Number(carrier_id) : undefined
-    );
-
-    res.status(200).json({
-      success: true,
-      coverage: summaries
-    });
-  } catch (err: any) {
-    console.error('❌ Get Room Coverage Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch room coverage',
-      message: err.message
-    });
-  }
-};
-
-// ==================== HEATMAP ENDPOINTS ====================
-
-// GET /api/hotspot/heatmap - Get heatmap tiles for a specific zoom and bounds
-export const getHeatmapTiles = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { zoom, min_x, min_y, max_x, max_y, carrier_id } = req.query;
-
-    const toFiniteNumber = (v: any): number | null => {
-      if (v === undefined || v === null) return null;
-      const n = Number(v);
-      return Number.isFinite(n) ? n : null;
-    };
-
-    const zoomN = toFiniteNumber(zoom);
-    const minXN = toFiniteNumber(min_x);
-    const minYN = toFiniteNumber(min_y);
-    const maxXN = toFiniteNumber(max_x);
-    const maxYN = toFiniteNumber(max_y);
-    const carrierIdN = carrier_id !== undefined ? toFiniteNumber(carrier_id) : null;
-
-    if (zoomN === null || minXN === null || minYN === null || maxXN === null || maxYN === null) {
-      res.status(400).json({
-        success: false,
-        error: 'zoom, min_x, min_y, max_x, max_y must be valid numbers'
-      });
-      return;
-    }
-
-    const tiles = await HeatmapTileModel.findByZoomAndBounds(
-      zoomN,
-      minXN,
-      minYN,
-      maxXN,
-      maxYN,
-      carrierIdN !== null ? carrierIdN : undefined
-    );
-
-    res.status(200).json({
-      success: true,
-      tiles
-    });
-  } catch (err: any) {
-    console.error('❌ Get Heatmap Tiles Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch heatmap tiles',
-      message: err.message
-    });
-  }
-};
-
-// ==================== COMMUNITY (GPS) ENDPOINTS ====================
-
-// GET /api/hotspot/nearby - Get nearby aggregated coverage summaries ranked by GPS distance
-export const getNearbyCoverageSummaries = async (req: Request, res: Response): Promise<void> => {
-  console.log('🔥 getNearbyCoverageSummaries called:', req.query);
-  try {
-    const { latitude, longitude, radiusMeters, carrier_id } = req.query;
-
-    const latN = latitude !== undefined ? Number(latitude) : NaN;
-    const lngN = longitude !== undefined ? Number(longitude) : NaN;
-
-    // 1. Validate latitude & longitude
-    if (!Number.isFinite(latN) || !Number.isFinite(lngN) || latN < -90 || latN > 90 || lngN < -180 || lngN > 180) {
-      res.status(400).json({
-        success: false,
-        error: 'latitude (-90 to 90) and longitude (-180 to 180) must be valid numbers'
-      });
-      return;
-    }
-
-    // 2. Validate radiusMeters if provided
-    let radiusN = 1500;
-    if (radiusMeters !== undefined) {
-      const r = Number(radiusMeters);
-      if (!Number.isFinite(r) || r <= 0 || r > 50000) {
-        res.status(400).json({
-          success: false,
-          error: 'radiusMeters must be a positive number up to 50000'
-        });
+    const rawRadius = req.query.radius_m ?? req.query.radiusMeters;
+    let radiusM: number = hotspotConfig.nearby.defaultRadiusM;
+    if (rawRadius !== undefined) {
+      const r = toNumber(rawRadius);
+      if (r == null || r < 50 || r > hotspotConfig.nearby.maxRadiusM) {
+        sendError(res, 400, `radius_m must be between 50 and ${hotspotConfig.nearby.maxRadiusM}`);
         return;
       }
-      radiusN = r;
+      radiusM = r;
     }
 
-    // 3. Validate carrier_id if provided
-    let carrierIdN: number | undefined;
-    if (carrier_id !== undefined) {
-      const cId = Number(carrier_id);
-      if (!Number.isFinite(cId) || cId <= 0) {
-        res.status(400).json({
-          success: false,
-          error: 'carrier_id must be a valid positive integer'
-        });
-        return;
-      }
-
-      const carrierRecord = await CarrierModel.findById(cId);
-      if (!carrierRecord || !carrierRecord.is_active) {
-        res.status(400).json({
-          success: false,
-          error: `Carrier ID ${cId} is invalid or inactive`
-        });
-        return;
-      }
-      carrierIdN = cId;
+    const accuracyM = req.query.accuracy_m !== undefined ? toNumber(req.query.accuracy_m) : null;
+    if (req.query.accuracy_m !== undefined && (accuracyM == null || accuracyM <= 0)) {
+      sendError(res, 400, 'accuracy_m must be a positive number');
+      return;
     }
 
-    // Fetch nearby coverage summaries (max age 7 days for live recommendations)
-    const nearby = await CoverageSummaryModel.findNearby({
-      latitude: latN,
-      longitude: lngN,
-      radiusMeters: radiusN,
-      carrierId: carrierIdN,
-      maxAgeDays: 7,
-      limit: 20,
+    const scope = await parseCarrierScope(req.query, res);
+    if (!scope) return;
+
+    const spots = await getNearbySpots({
+      latitude,
+      longitude,
+      radiusM,
+      carrierId: scope.carrier?.id ?? null,
+      carrierNames: await carrierNameMap(),
     });
 
-    const now = Date.now();
-
-    // Enrich nearby results with location resolution and freshness metadata
-    const enrichedNearby = await Promise.all(
-      nearby.map(async (row: any) => {
-        let placeName = row.place_name;
-        let formattedAddress = row.formatted_address;
-        let googlePlaceId = row.google_place_id;
-
-        const hasLabel =
-          (placeName && String(placeName).trim().length > 0) ||
-          (formattedAddress && String(formattedAddress).trim().length > 0);
-
-        if (!hasLabel) {
-          const lat = Number(row.average_latitude);
-          const lng = Number(row.average_longitude);
-          if (Number.isFinite(lat) && Number.isFinite(lng)) {
-            try {
-              const resolved = await resolveLocation(lat, lng);
-              placeName = resolved.place_name ?? null;
-              formattedAddress = resolved.formatted_address ?? null;
-              googlePlaceId = resolved.google_place_id ?? null;
-            } catch {
-              // Resolution is best effort
-            }
-          }
-        }
-
-        // Calculate freshness metadata
-        const lastTimeIso = row.last_measurement_at || row.last_updated;
-        const lastTimestamp = lastTimeIso ? new Date(lastTimeIso).getTime() : now;
-        const ageSeconds = Math.max(0, Math.floor((now - lastTimestamp) / 1000));
-
-        let freshnessState: 'fresh' | 'recent' | 'today' | 'older' | 'historical' = 'fresh';
-        if (ageSeconds > 604800) freshnessState = 'historical';
-        else if (ageSeconds > 86400) freshnessState = 'older';
-        else if (ageSeconds > 3600) freshnessState = 'today';
-        else if (ageSeconds > 600) freshnessState = 'recent';
-
-        // Sample count confidence label
-        const count = Number(row.measurement_count || 0);
-        let confidenceLabel = 'Normal';
-        if (count <= 1) confidenceLabel = 'Initial report';
-        else if (count <= 4) confidenceLabel = 'Limited data';
-
-        return {
-          ...row,
-          place_name: placeName,
-          formatted_address: formattedAddress,
-          google_place_id: googlePlaceId,
-          data_age_seconds: ageSeconds,
-          freshness_state: freshnessState,
-          is_historical: ageSeconds > 604800,
-          confidence_label: confidenceLabel,
-        };
-      })
-    );
+    spots.sort(compareSpots);
+    const nearby = spots.slice(0, hotspotConfig.nearby.maxResults);
+    const recommended = scope.carrier ? pickRecommended(spots) : null;
 
     res.status(200).json({
       success: true,
+      generated_at: new Date().toISOString(),
       query: {
-        latitude: latN,
-        longitude: lngN,
-        radius_meters: radiusN,
-        carrier_id: carrierIdN || null,
+        latitude,
+        longitude,
+        accuracy_m: accuracyM,
+        radius_m: radiusM,
+        carrier_id: scope.carrier?.id ?? null,
+        all_carriers: scope.carrier == null,
       },
-      nearby: enrichedNearby
+      carrier: scope.carrier ? publicCarrier(scope.carrier) : null,
+      nearby,
+      recommended,
     });
   } catch (err: any) {
     console.error('❌ Get Nearby Coverage Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch nearby coverage summaries',
-      message: err.message
-    });
+    sendError(res, 500, 'Failed to fetch nearby coverage');
   }
 };
 
-
-
-
-// ==================== ANALYTICS ENDPOINTS ====================
-
-
-// GET /api/hotspot/analytics/building/:buildingId - Get analytics for a building
-export const getBuildingAnalytics = async (req: Request, res: Response): Promise<void> => {
+/**
+ * GET /api/hotspot/place?latitude&longitude
+ * Names the place at a position:
+ *   { place: { name, relation: 'inside'|'near', distance_m, category, source } | null,
+ *     area: "University of Ghana" | null, attribution: [...] }
+ * The position is only used for the lookup; it is not stored or logged.
+ */
+export const getPlace = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { buildingId } = req.params;
-    const { carrier_id } = req.query;
-
-    // Get measurement count
-    const measurementCount = await MeasurementModel.countByBuilding(
-      parseInt(buildingId),
-      carrier_id ? Number(carrier_id) : undefined
-    );
-
-    // Get coverage summary
-    const coverage = await CoverageSummaryModel.findByBuilding(
-      parseInt(buildingId),
-      carrier_id ? Number(carrier_id) : undefined
-    );
-
-    // Prefer Google place_name when available for analytics.
-    // coverage is sourced from hotspot_coverage_summary; we enrich it with the latest
-    // hotspot_measurements row per room_id/building_id that has place_name.
-    const enrichedCoverage = [] as any[];
-    for (const row of coverage as any[]) {
-      let place_name: string | null = null;
-      let formatted_address: string | null = null;
-      let google_place_id: string | null = null;
-
-      if (row.room_id) {
-        const q = `
-          SELECT place_name, formatted_address, google_place_id
-          FROM hotspot_measurements
-          WHERE room_id = $1 AND place_name IS NOT NULL
-          ORDER BY measurement_timestamp DESC
-          LIMIT 1
-        `;
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const { pool } = await import('../db.js');
-        const r = await pool.query(q, [row.room_id]);
-        if (r.rows[0]) {
-          place_name = r.rows[0].place_name;
-          formatted_address = r.rows[0].formatted_address;
-          google_place_id = r.rows[0].google_place_id;
-        }
-      } else if (row.building_id) {
-        const q = `
-          SELECT place_name, formatted_address, google_place_id
-          FROM hotspot_measurements
-          WHERE building_id = $1 AND place_name IS NOT NULL
-          ORDER BY measurement_timestamp DESC
-          LIMIT 1
-        `;
-        const r = await (await import('../db.js')).pool.query(q, [row.building_id]);
-        if (r.rows[0]) {
-          place_name = r.rows[0].place_name;
-          formatted_address = r.rows[0].formatted_address;
-          google_place_id = r.rows[0].google_place_id;
-        }
-      }
-
-      enrichedCoverage.push({
-        ...row,
-        place_name,
-        formatted_address,
-        google_place_id,
-      });
+    const latitude = toNumber(req.query.latitude);
+    const longitude = toNumber(req.query.longitude);
+    if (latitude == null || longitude == null || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+      sendError(res, 400, 'latitude (-90 to 90) and longitude (-180 to 180) are required');
+      return;
     }
+
+    const { place, area } = await lookupPlace(latitude, longitude);
+    res.status(200).json({ success: true, place, area, attribution: placeAttributions() });
+  } catch (err: any) {
+    console.error('❌ Get Place Error:', err?.message ?? err);
+    sendError(res, 500, 'Failed to look up the place');
+  }
+};
+
+/**
+ * GET /api/hotspot/coverage/cells?min_lat&min_lng&max_lat&max_lng&carrier_id|all_carriers=true
+ * Grid cells for the coverage map (up to 90 days, refreshed every few minutes).
+ */
+export const getCoverageCells = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const minLat = toNumber(req.query.min_lat);
+    const minLng = toNumber(req.query.min_lng);
+    const maxLat = toNumber(req.query.max_lat);
+    const maxLng = toNumber(req.query.max_lng);
+    if (
+      minLat == null || minLng == null || maxLat == null || maxLng == null ||
+      minLat > maxLat || minLng > maxLng ||
+      Math.abs(minLat) > 90 || Math.abs(maxLat) > 90 || Math.abs(minLng) > 180 || Math.abs(maxLng) > 180
+    ) {
+      sendError(res, 400, 'min_lat, min_lng, max_lat and max_lng must describe a valid area');
+      return;
+    }
+    const maxSpan = hotspotConfig.map.maxBboxSpanDegrees;
+    if (maxLat - minLat > maxSpan || maxLng - minLng > maxSpan) {
+      sendError(res, 400, `The requested area is too large (max ${maxSpan}° per side). Zoom in.`, {
+        code: 'AREA_TOO_LARGE',
+      });
+      return;
+    }
+
+    const scope = await parseCarrierScope(req.query, res);
+    if (!scope) return;
+
+    const { cells, refreshedAt } = await getMapCells({
+      minLat,
+      minLng,
+      maxLat,
+      maxLng,
+      carrierId: scope.carrier?.id ?? null,
+      carrierNames: await carrierNameMap(),
+    });
 
     res.status(200).json({
       success: true,
-      analytics: {
-        measurement_count: measurementCount,
-        coverage_summary: enrichedCoverage
-      }
+      carrier_id: scope.carrier?.id ?? null,
+      refreshed_at: refreshedAt,
+      cells,
     });
   } catch (err: any) {
-    console.error('❌ Get Building Analytics Error:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch building analytics',
-      message: err.message
+    console.error('❌ Get Coverage Cells Error:', err);
+    sendError(res, 500, 'Failed to fetch coverage map');
+  }
+};
+
+/**
+ * GET /api/hotspot/analytics/carriers[?campus_code=LEGON]
+ * Carrier comparison for the area around a campus over the last 30 days.
+ */
+export const getCarrierAnalytics = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const code = typeof req.query.campus_code === 'string' ? normalizeIdentifier(req.query.campus_code) : '';
+    const campus = code ? await CampusModel.findByCodeOrId(code) : (await CampusModel.findAll(true))[0] ?? null;
+    if (!campus) {
+      sendError(res, 404, 'Campus not found');
+      return;
+    }
+
+    const carriers = await getActiveCarriers();
+    const summaries = await getCarrierAreaSummaries({
+      latitude: Number(campus.latitude),
+      longitude: Number(campus.longitude),
+      radiusM: hotspotConfig.map.analyticsRadiusM,
+      carriers,
     });
+
+    res.status(200).json({
+      success: true,
+      campus: { id: campus.id, code: campus.code, name: campus.name },
+      window_days: hotspotConfig.map.analyticsWindowDays,
+      radius_m: hotspotConfig.map.analyticsRadiusM,
+      carriers: summaries,
+    });
+  } catch (err: any) {
+    console.error('❌ Get Carrier Analytics Error:', err);
+    sendError(res, 500, 'Failed to fetch carrier analytics');
   }
 };
