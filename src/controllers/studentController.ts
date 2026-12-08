@@ -12,6 +12,9 @@ import { deliveryCodeManager } from '../utils/DeliveryCodeManager.js';
 import imagekit, { shouldUseImageKit } from '../config/imagekit.js';
 import { getLocalUrl, deleteLocalFile } from '../config/multer.js';
 import { isValidUniversityEmail, getAllUniversities } from '../models/universityModel.js';
+import { deleteStudentAccount } from '../services/accountDeletionService.js';
+import { getJwtSecret, JWT_EXPIRES_IN } from '../config/auth.js';
+import { toLocalGhanaPhone } from '../services/smsService.js';
 
 // Email transporter (Gmail) - Initialize only if credentials are provided
 let transporter: any = null;
@@ -212,7 +215,29 @@ export const completeRegistration = async (req: Request, res: Response): Promise
     graduation_year = null,
   } = req.body;
 
-  if (!student_id || !email || !first_name || !last_name || !phone || !gender || !date_of_birth || !hall_of_residence) {
+  if (!phone) {
+    res.status(400).json({ error: 'Phone number is required. It is used to send your password reset codes.' });
+    return;
+  }
+  // Stored in one format (0241234567) so password reset texts always find it.
+  const phoneLocal = toLocalGhanaPhone(String(phone));
+  if (!phoneLocal) {
+    res.status(400).json({ error: 'Enter a valid Ghanaian mobile number, for example 0241234567.' });
+    return;
+  }
+
+  // Gender and hall of residence are required (the form asks for both).
+  if (!gender || !['Male', 'Female', 'Other'].includes(String(gender))) {
+    res.status(400).json({ error: 'Please select your gender.' });
+    return;
+  }
+  if (!hall_of_residence || !String(hall_of_residence).trim()) {
+    res.status(400).json({ error: 'Please select your hall of residence (or "Off-Campus").' });
+    return;
+  }
+
+  // Date of birth is no longer asked for at registration.
+  if (!student_id || !email || !first_name || !last_name) {
     console.log('❌ Missing required fields from Step 1');
     res.status(400).json({ error: 'Missing required registration data from Step 1.' });
     return;
@@ -267,9 +292,12 @@ export const completeRegistration = async (req: Request, res: Response): Promise
           file: idCardFile.buffer,
           fileName: `${student_id}-idcard-${Date.now()}.jpg`,
           folder: "/unyva_idcards",
+          // ID cards are personal documents: private files only open through
+          // a signed URL (ImageKit dashboard or a signed link), never publicly.
+          isPrivateFile: true,
         }).then(result => {
           idCardUrl = result.url;
-          console.log('🆔 ID card uploaded to ImageKit:', idCardUrl);
+          console.log('🆔 ID card stored privately for', student_id);
           return pool.query('UPDATE students SET id_card = $1 WHERE student_id = $2', [result.url, student_id]);
         }).catch(error => {
           console.error('⚠️ ID card upload failed:', error.message);
@@ -288,12 +316,9 @@ export const completeRegistration = async (req: Request, res: Response): Promise
       console.log('📤 Image upload/update results:', results.map(r => r.status));
     });
 
-    // Convert date from "DD-MM-YYYY" to "YYYY-MM-DD" for PostgreSQL
-    const [day, month, year] = date_of_birth.split('-');
-    const formattedDob = `${year}-${month}-${day}`;
-
-    console.log('📅 Original date:', date_of_birth);
-    console.log('📅 Formatted date for PostgreSQL:', formattedDob);
+    // Optional: older app versions still send "DD-MM-YYYY"; store it as YYYY-MM-DD, otherwise leave it empty.
+    const dobMatch = /^(\d{2})-(\d{2})-(\d{4})$/.exec(String(date_of_birth ?? '').trim());
+    const formattedDob = dobMatch ? `${dobMatch[3]}-${dobMatch[2]}-${dobMatch[1]}` : null;
 
     // Get university_id from universities table if university is provided
     let universityId = null;
@@ -324,7 +349,7 @@ export const completeRegistration = async (req: Request, res: Response): Promise
         email,
         first_name,
         last_name,
-        phone,
+        phoneLocal,
         gender,
         formattedDob,
         hall_of_residence,
@@ -445,9 +470,7 @@ export const verifyEmail = async (req: Request, res: Response): Promise<void> =>
 
 // LOGIN - UPDATED TO INCLUDE ROLE IN RESPONSE
 export const loginStudent = async (req: Request, res: Response): Promise<void> => {
-  const { student_id, password } = req.body;
-
-  console.log('🔐 Login attempt for student_id:', student_id);
+  const { student_id, password } = req.body ?? {};
 
   if (!student_id || !password) {
     res.status(400).json({ error: 'Student ID and password are required' });
@@ -457,32 +480,16 @@ export const loginStudent = async (req: Request, res: Response): Promise<void> =
   try {
     const result = await pool.query(
       'SELECT * FROM students WHERE student_id = $1',
-      [student_id]
+      [String(student_id).trim()]
     );
 
     const student = result.rows[0];
 
-    console.log('📋 Student found:', student ? 'Yes' : 'No');
-    if (student) {
-      console.log('📋 Student has password:', !!student.password);
-      console.log('📋 Student is verified:', student.is_verified);
-      console.log('🎯 Student role:', student.role || 'buyer_seller');
-    }
-
-    if (!student) {
+    // Same answer for an unknown ID and a wrong password, so IDs cannot be probed.
+    if (!student || !student.password || !(await bcrypt.compare(String(password), student.password))) {
       res.status(401).json({ error: 'Invalid student ID or password' });
       return;
     }
-
-    const match = await bcrypt.compare(password, student.password);
-    console.log('🔑 Password match:', match);
-    if (!match) {
-      res.status(401).json({ error: 'Invalid student ID or password' });
-      return;
-    }
-
-    const jwtSecret = process.env.JWT_SECRET || 'your-super-secret-jwt-key-change-this-in-production';
-    console.log('🔑 Using JWT secret:', jwtSecret ? 'Set' : 'Not set');
 
     // Include role in JWT token
     const token = jwt.sign(
@@ -493,8 +500,8 @@ export const loginStudent = async (req: Request, res: Response): Promise<void> =
         last_name: student.last_name,
         role: student.role || 'buyer_seller',
       },
-      jwtSecret,
-      { expiresIn: '7d' }
+      getJwtSecret(),
+      { expiresIn: JWT_EXPIRES_IN }
     );
 
     // Return role information in response
@@ -774,152 +781,46 @@ export const updateStudentProfile = async (req: any, res: Response): Promise<voi
   }
 };
 
-// DELETE: Account deletion - COMPLETE DATA CLEANUP
+// DELETE /api/students/delete-account: the signed-in student deletes their own account.
 export const deleteAccount = async (req: any, res: Response): Promise<void> => {
+  const studentId = req.user?.student_id ? String(req.user.student_id) : null;
+  if (!studentId) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+
+  // Older app versions also send an email / student_id in the body. Only the
+  // signed-in account can ever be deleted; a different identifier is refused.
+  const { email, student_id } = req.body ?? {};
+  const tokenEmail = String(req.user?.email ?? '').toLowerCase();
+  if (
+    (student_id != null && String(student_id) !== studentId) ||
+    (email && tokenEmail && String(email).toLowerCase() !== tokenEmail)
+  ) {
+    res.status(403).json({ error: 'You can only delete your own account' });
+    return;
+  }
+
   try {
-    const { email, student_id } = req.body;
-
-    if (!email && !student_id) {
-      res.status(400).json({ error: 'Email or student_id is required in the request body' });
+    const result = await deleteStudentAccount(studentId);
+    if (!result.ok) {
+      if (result.reason === 'not_found') {
+        res.status(404).json({ error: 'Account not found' });
+      } else {
+        res.status(409).json({
+          error: 'Your account could not be deleted right now. Please contact support so we can remove it for you.',
+        });
+      }
       return;
     }
 
-    console.log('🗑️ ACCOUNT DELETION REQUEST RECEIVED');
-    console.log('📧 Email:', email);
-    console.log('👤 Student ID:', student_id);
-
-    // Find the student by email or student_id
-    let studentQuery = 'SELECT * FROM students WHERE ';
-    let queryParams: any[] = [];
-    if (email && student_id) {
-      studentQuery += 'email = $1 OR student_id = $2';
-      queryParams = [email, student_id];
-    } else if (email) {
-      studentQuery += 'email = $1';
-      queryParams = [email];
-    } else {
-      studentQuery += 'student_id = $1';
-      queryParams = [student_id];
-    }
-
-    const studentResult = await pool.query(studentQuery, queryParams);
-    if (studentResult.rows.length === 0) {
-      res.status(404).json({ error: 'User not found' });
-      return;
-    }
-
-    const student = studentResult.rows[0];
-    const studentId = student.student_id;
-
-    console.log('👤 Found student:', studentId);
-
-    // Start transaction for complete data cleanup
-    const client = await pool.connect();
-
-    try {
-      await client.query('BEGIN');
-
-      // Delete images from ImageKit or local storage if they exist
-      if (student.profile_picture) {
-        try {
-          if (shouldUseImageKit() && imagekit) {
-            const urlParts = student.profile_picture.split('/');
-            const fileId = urlParts[urlParts.length - 1];
-            await imagekit.deleteFile(fileId);
-            console.log('🗑️ Deleted profile picture from ImageKit:', fileId);
-          } else {
-            const parts = student.profile_picture.split('/');
-            const filename = parts[parts.length - 1];
-            await deleteLocalFile('profiles', filename);
-            console.log('🗑️ Deleted local profile picture:', filename);
-          }
-        } catch (imageError) {
-          console.error('⚠️ Failed to delete profile picture:', imageError);
-        }
-      }
-
-      if (student.id_card) {
-        try {
-          if (shouldUseImageKit() && imagekit) {
-            const urlParts = student.id_card.split('/');
-            const fileId = urlParts[urlParts.length - 1];
-            await imagekit.deleteFile(fileId);
-            console.log('🗑️ Deleted ID card from ImageKit:', fileId);
-          } else {
-            const parts = student.id_card.split('/');
-            const filename = parts[parts.length - 1];
-            await deleteLocalFile('idcards', filename);
-            console.log('🗑️ Deleted local ID card:', filename);
-          }
-        } catch (imageError) {
-          console.error('⚠️ Failed to delete ID card:', imageError);
-        }
-      }
-
-      // 1. Delete all reviews by this student
-      console.log('🗑️ Deleting reviews...');
-      await client.query('DELETE FROM reviews WHERE student_id = $1', [studentId]);
-
-      // 2. Delete all products by this student
-      console.log('🗑️ Deleting products...');
-      await client.query('DELETE FROM products WHERE seller_id = $1', [studentId]);
-
-      // 3. Delete all services by this student
-      console.log('🗑️ Deleting services...');
-      await client.query('DELETE FROM services WHERE provider_id = $1', [studentId]);
-
-      // 4. Delete all cart items by this student
-      console.log('🗑️ Deleting cart items...');
-      await client.query('DELETE FROM cart WHERE student_id = $1', [studentId]);
-
-      // Note: Keeping transaction records (orders, payments, deliveries) for 6 months
-
-      // 5. Finally, delete the student record
-      console.log('🗑️ Deleting student record...');
-      const deleteResult = await client.query(
-        'DELETE FROM students WHERE student_id = $1 RETURNING student_id, email, first_name, last_name',
-        [studentId]
-      );
-
-      if (deleteResult.rows.length === 0) {
-        await client.query('ROLLBACK');
-        res.status(404).json({ error: 'Student not found' });
-        return;
-      }
-
-      await client.query('COMMIT');
-
-      console.log('✅ ACCOUNT DELETION COMPLETED SUCCESSFULLY');
-      console.log('👤 Deleted student:', deleteResult.rows[0]);
-
-      res.status(200).json({
-        message: 'Account deleted successfully. Personal data and listings have been removed. Transaction records are retained for 6 months.',
-        deleted_student: deleteResult.rows[0]
-      });
-
-    } catch (deleteError: any) {
-      await client.query('ROLLBACK');
-      console.error('❌ Account deletion transaction failed:', deleteError);
-      throw deleteError;
-    } finally {
-      client.release();
-    }
-
+    res.status(200).json({
+      message:
+        'Account deleted. Your profile, listings and pictures have been removed. Orders you took part in are kept for the other person without your details.',
+      deleted_student: result.student,
+    });
   } catch (err: any) {
-    console.error('❌ Account Deletion Error:', err);
-    console.error('Error details:', {
-      message: err.message,
-      code: err.code,
-      detail: err.detail,
-      table: err.table,
-      constraint: err.constraint,
-      stack: err.stack
-    });
-    res.status(500).json({
-      error: 'Failed to delete account',
-      message: err.message,
-      code: err.code,
-      detail: err.detail
-    });
+    console.error('❌ Account deletion failed:', err?.message ?? err);
+    res.status(500).json({ error: 'Failed to delete account' });
   }
 };

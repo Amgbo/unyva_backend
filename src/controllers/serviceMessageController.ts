@@ -12,6 +12,7 @@ import {
   serviceThreadExists,
 } from '../models/serviceMessageModel.js';
 import { notificationService } from '../services/notificationService.js';
+import { getBlockedIds, isBlockedBetween } from '../services/moderationService.js';
 
 const MAX_MESSAGE_LENGTH = 2000;
 // New conversations can only be started on listed services.
@@ -95,6 +96,10 @@ export const sendServiceMessage = async (req: AuthRequest, res: Response): Promi
     }
 
     const receiverId = isProvider ? customerId : providerId;
+    if (await isBlockedBetween(userId, receiverId)) {
+      res.status(403).json({ success: false, error: "You can't message this person.", code: 'BLOCKED' });
+      return;
+    }
     const newMessage = await createServiceMessage({
       service_id: serviceId,
       customer_id: customerId,
@@ -236,7 +241,10 @@ export const getServiceInboxController = async (req: AuthRequest, res: Response)
       return;
     }
 
-    const inbox = await getServiceInbox(userId);
+    const [allThreads, blocked] = await Promise.all([getServiceInbox(userId), getBlockedIds(userId)]);
+    // Conversations with people this student has blocked are hidden.
+    const blockedSet = new Set(blocked);
+    const inbox = allThreads.filter((t: any) => !blockedSet.has(String(t.other_user_id)));
     res.status(200).json({ success: true, count: inbox.length, inbox });
   } catch (error) {
     console.error('❌ Error fetching service inbox:', error);

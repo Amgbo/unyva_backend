@@ -41,7 +41,7 @@ router.post('/verify-payment', express.json(), async (req: Request, res: Respons
       return;
     }
 
-    const verifyResponse = await axios.get(`https://api.paystack.co/transaction/verify/${reference}`, {
+    const verifyResponse = await axios.get(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       headers: {
         Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
         'Content-Type': 'application/json',
@@ -54,7 +54,11 @@ router.post('/verify-payment', express.json(), async (req: Request, res: Respons
       // Payment successful
       res.json({ success: true, message: 'Payment verified successfully' });
     } else {
-      res.status(400).json({ success: false, message: 'Payment verification failed', transaction: data });
+      res.status(400).json({
+        success: false,
+        message: 'Payment verification failed',
+        transaction: { reference: data?.reference ?? null, status: data?.status ?? null },
+      });
     }
   } catch (error) {
     console.error('Payment verification error:', error);

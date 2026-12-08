@@ -64,7 +64,11 @@ export const getLocalUrl = (folder: string, filename: string) => {
 
 // Delete local file helper
 export const deleteLocalFile = async (folder: string, filename: string) => {
-  const filePath = path.join(process.cwd(), 'uploads', folder, filename);
+  // basename() stops "../" in a file name from reaching outside the uploads folder.
+  const safeName = path.basename(String(filename || ''));
+  const safeFolder = path.basename(String(folder || ''));
+  if (!safeName || safeName === '.' || safeName === '..') return false;
+  const filePath = path.join(process.cwd(), 'uploads', safeFolder, safeName);
   try {
     await fs.promises.unlink(filePath);
     return true;

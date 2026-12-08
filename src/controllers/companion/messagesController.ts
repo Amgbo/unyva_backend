@@ -13,6 +13,7 @@ import { getFoundItemSummary } from '../../models/companion/companionMessageMode
 import { notificationService } from '../../services/notificationService.js';
 import { handleControllerError } from '../../utils/apiError.js';
 import { getStudentDisplayName } from '../../utils/studentName.js';
+import { getBlockedIds, isBlockedBetween } from '../../services/moderationService.js';
 
 export function buildDirectThreadId(a: string, b: string): string {
   const [x, y] = [String(a), String(b)].sort();
@@ -54,6 +55,9 @@ export async function sendMessageController(req: Request, res: Response) {
       if (!receiver_id) {
         return res.status(400).json({ error: 'Cannot determine recipient for this booking' });
       }
+      if (await isBlockedBetween(sender, receiver_id)) {
+        return res.status(403).json({ error: "You can't message this person.", code: 'BLOCKED' });
+      }
 
       message = await sendCompanionMessage({
         booking_id: threadId,
@@ -94,6 +98,9 @@ export async function sendMessageController(req: Request, res: Response) {
       const studentCheck = await pool.query('SELECT student_id FROM students WHERE student_id = $1', [receiver_id]);
       if (studentCheck.rows.length === 0) {
         return res.status(404).json({ error: 'Recipient user not found' });
+      }
+      if (await isBlockedBetween(sender, receiver_id)) {
+        return res.status(403).json({ error: "You can't message this person.", code: 'BLOCKED' });
       }
 
       // Keep an existing (already membership-checked) thread id as-is so stored
@@ -176,8 +183,13 @@ export async function getDmThreadsController(req: Request, res: Response) {
     const userId = (req as any).student?.student_id || (req as any).user?.student_id;
     if (!userId) return res.status(401).json({ error: 'Unauthorized' });
 
-    const threads = await getUserDmThreads(userId);
-    return res.json({ threads });
+    const [threads, blocked] = await Promise.all([getUserDmThreads(userId), getBlockedIds(String(userId))]);
+    // Hide conversations with people this student has blocked ("dm:<id>:<id>").
+    const blockedSet = new Set(blocked);
+    const visible = threads.filter(
+      (threadId: string) => !String(threadId).split(':').slice(1).some((id) => id !== String(userId) && blockedSet.has(id))
+    );
+    return res.json({ threads: visible });
   } catch (e: any) {
     return handleControllerError(res, e, {
       statusCode: 400,

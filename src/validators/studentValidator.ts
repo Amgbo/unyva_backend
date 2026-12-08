@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { normalizeGhanaPhone } from '../services/smsService.js';
 
 /**
  * Role selection validation schema
@@ -55,12 +56,17 @@ export const registerStep1Schema = z.object({
       // This will be enhanced with real-time validation later
       return true;
     }, { message: 'Email domain must match selected university' }),
-  phone: z.string().optional().or(z.literal('')),
-  gender: z.enum(['Male', 'Female', 'Other']).optional().or(z.literal('')),
+  // Required: password reset codes are sent to it by SMS.
+  phone: z
+    .string({ required_error: 'Phone number is required' })
+    .refine((value) => normalizeGhanaPhone(value) !== null, {
+      message: 'Enter a valid Ghanaian mobile number, for example 0241234567',
+    }),
+  gender: z.enum(['Male', 'Female', 'Other'], { required_error: 'Gender is required' }),
   date_of_birth: z.string().optional().or(z.literal('')),
   
   // CHANGED: address → hall_of_residence
-  hall_of_residence: z.string().optional().or(z.literal('')),
+  hall_of_residence: z.string({ required_error: 'Hall of residence is required' }).trim().min(1, 'Hall of residence is required'),
   
   // NEW: Room number field (optional)
   room_number: z.string().optional().or(z.literal('')),

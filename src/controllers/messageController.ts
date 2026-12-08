@@ -13,6 +13,7 @@ import {
   CreateMessageData
 } from '../models/productMessageModel.js';
 import { notificationService } from '../services/notificationService.js';
+import { getBlockedIds, isBlockedBetween } from '../services/moderationService.js';
 
 // POST /api/messages/product - Send a message for a product
 export const sendProductMessage = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -63,6 +64,11 @@ export const sendProductMessage = async (req: AuthRequest, res: Response): Promi
     } else {
       // Sender is buyer, receiver is seller
       receiverId = sellerId;
+    }
+
+    if (await isBlockedBetween(String(senderId), String(receiverId))) {
+      res.status(403).json({ success: false, error: "You can't message this person.", code: 'BLOCKED' });
+      return;
     }
 
     // Create message
@@ -254,7 +260,10 @@ export const getSellerInboxController = async (req: AuthRequest, res: Response):
       return;
     }
 
-    const inbox = await getSellerInbox(userId);
+    const [allThreads, blocked] = await Promise.all([getSellerInbox(userId), getBlockedIds(String(userId))]);
+    // Conversations with people this student has blocked are hidden.
+    const blockedSet = new Set(blocked);
+    const inbox = allThreads.filter((t: any) => !blockedSet.has(String(t.other_user_id)));
 
     res.status(200).json({
       success: true,

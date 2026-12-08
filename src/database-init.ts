@@ -1,4 +1,6 @@
 import { pool } from './db.js';
+import { ensureModerationSchema } from './services/moderationService.js';
+import { ensurePasswordResetSchema } from './services/passwordResetService.js';
 
 // Mirrors migrations/048_listing_fees.sql; keep the two in sync.
 async function ensureListingFeeSchema() {
@@ -477,6 +479,10 @@ async function initializeDatabase() {
     console.log('✅ Hotspot module uses PostGIS schema (managed by migrations)');
 
     await ensureListingFeeSchema();
+    // Reports and blocks (mirrors migrations/054_content_reports_and_blocks.sql).
+    await ensureModerationSchema();
+    // Password reset codes (mirrors migrations/055_password_reset_codes.sql).
+    await ensurePasswordResetSchema();
 
     console.log('🎉 Database initialization completed successfully!');
 

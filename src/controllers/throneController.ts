@@ -1,26 +1,25 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/authMiddleware.js';
 import { ThroneModel } from '../models/throneModel.js';
+import { ADMIN_STUDENT_ID } from '../config/listingFees.js';
+import { awardThronesForWeek, lastCompletedWeekStart } from '../services/throneJob.js';
 
 export class ThroneController {
-  // Calculate thrones for current week (admin endpoint)
+  // Calculate thrones for the last completed week (admin only). The server also
+  // does this automatically every week (services/throneJob.ts).
   static async calculateWeeklyThrones(req: AuthRequest, res: Response) {
     try {
-      // Get the start of current week (Monday)
-      const now = new Date();
-      const dayOfWeek = now.getDay(); // 0 = Sunday, 1 = Monday, etc.
-      const diff = now.getDate() - dayOfWeek + (dayOfWeek === 0 ? -6 : 1); // Adjust for Sunday
-      const weekStart = new Date(now.setDate(diff));
-      weekStart.setHours(0, 0, 0, 0);
-
-      // Check if already calculated
-      const alreadyCalculated = await ThroneModel.areThronesCalculatedForWeek(weekStart);
-      if (alreadyCalculated) {
-        return res.status(400).json({ error: 'Thrones already calculated for this week' });
+      if (String(req.user?.student_id ?? '') !== ADMIN_STUDENT_ID && req.user?.role !== 'admin') {
+        return res.status(403).json({ error: 'Access denied. Admin privileges required.' });
       }
 
-      const thrones = await ThroneModel.calculateWeeklyThrones(weekStart);
-      res.json({ thrones, weekStart });
+      const weekStart = lastCompletedWeekStart();
+      const awarded = await awardThronesForWeek(weekStart);
+      if (awarded === null) {
+        return res.status(400).json({ error: 'Thrones for last week are already calculated (or being calculated)' });
+      }
+      const thrones = await ThroneModel.getThroneHoldersForWeek(weekStart);
+      res.json({ thrones, weekStart, awarded });
     } catch (error) {
       console.error('Error calculating weekly thrones:', error);
       res.status(500).json({ error: 'Internal server error' });

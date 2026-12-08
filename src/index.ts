@@ -46,17 +46,15 @@ import { companionRoutes } from './routes/companion/companionRoutes.js';
 import downloadRoutes from './routes/downloadRoutes.js';
 import campusTodayRoutes from './routes/campusTodayRoutes.js';
 import { errorSanitizer } from './middleware/errorSanitizer.js';
+import { assertAuthConfig } from './config/auth.js';
+import moderationRoutes from './routes/moderationRoutes.js';
+import { startThroneJob, stopThroneJob } from './services/throneJob.js';
 
 
 
 
 // Initialize app
 const app = express();
-// TEMP: request logger to confirm /api requests are reaching this dev server
-app.use((req, _res, next) => {
-  console.log(`[req] ${req.method} ${req.originalUrl}`);
-  next();
-});
 const PORT = Number(process.env.PORT) || 5000;
 const HOST = process.env.HOST || '0.0.0.0'; // Listen on all interfaces
 
@@ -68,61 +66,37 @@ let server: any;
 let notificationCleanupInterval: ReturnType<typeof setInterval> | null = null;
 let isShuttingDown = false;
 
-// -------------------- OLD CORS CONFIG (commented out) --------------------
-/*
-const allowedOrigins = [
-  'http://localhost:8081',
-  'http://localhost:19006',
-  'http://localhost:5000',
-  'exp://10.128.105.124:8081',
-  'exp://your-app-url',
-  'http://10.128.105.124:8081',
+// -------------------- Security headers --------------------
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 
-  // For your current network IP
-  'http://172.20.10.4:5000',  // backend
-  'http://172.20.10.4:8081',  // Expo Metro
-  'exp://172.20.10.4:8081',   // Expo app
-];
+// -------------------- CORS --------------------
+// The mobile app sends no Origin header, so CORS never affects it. Browsers
+// may call the API only from:
+//   - this server's own pages (payment page, account-deletion form),
+//   - origins listed in ALLOWED_ORIGINS (comma-separated, e.g. the company website),
+//   - anywhere, when NODE_ENV is development/test and ALLOWED_ORIGINS is empty.
+// Other origins get no CORS headers, so the browser blocks the response.
+const configuredOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const corsOpenForDevelopment =
+  configuredOrigins.length === 0 && ['development', 'test'].includes(process.env.NODE_ENV ?? '');
 
-app.use(cors({
-  origin: (origin, callback) => {
-    console.log('Incoming origin:', origin); 
-    
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      console.log('CORS blocked for origin:', origin); 
-      callback(new Error(`CORS blocked for origin: ${origin}`));
-    }
-  },
-  credentials: true,
-}));
-*/
-
-// -------------------- CORS CONFIG (safer for credentials) --------------------
-// If ALLOWED_ORIGINS is provided in environment, use it as a whitelist.
-// Otherwise, reflect the request origin. This allows Access-Control-Allow-Credentials
-// to be true while still returning a specific origin header (not "*").
-const allowedOriginsEnv = process.env.ALLOWED_ORIGINS || '';
-const allowedOrigins = allowedOriginsEnv ? allowedOriginsEnv.split(',').map(s => s.trim()) : [];
-
-app.use(cors({
-  origin: (origin, callback) => {
-    // Allow non-browser requests (curl, server-to-server) which have no origin
-    if (!origin) return callback(null, true);
-
-    // If a whitelist is configured, only allow those origins
-    if (allowedOrigins.length > 0) {
-      if (allowedOrigins.includes(origin)) return callback(null, true);
-      console.log('CORS blocked for origin:', origin);
-      return callback(new Error(`CORS blocked for origin: ${origin}`));
-    }
-
-    // No whitelist configured — reflect the requesting origin
-    return callback(null, origin);
-  },
-  credentials: true,
-}));
+app.use(
+  cors<Request>((req, callback) => {
+    const origin = req.header('Origin');
+    const sameHost = Boolean(origin) && origin === `${req.protocol}://${req.get('host')}`;
+    const allowed = Boolean(origin) && (sameHost || corsOpenForDevelopment || configuredOrigins.includes(origin!));
+    callback(null, { origin: allowed ? origin : false, credentials: true });
+  })
+);
 
 // ESM-friendly __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -140,7 +114,11 @@ app.use('/api/payments/external', webPaymentPageRoutes);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Serve uploaded files statically
+// Serve uploaded files statically (local storage only; production uses ImageKit).
+// Student ID cards are never served publicly.
+app.use('/uploads/idcards', (_req: Request, res: Response) => {
+  res.sendStatus(404);
+});
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
 // Serve backend-owned app logo used by download page
@@ -181,16 +159,14 @@ app.use('/api/thrones', throneRoutes);
 app.use('/api/leaderboard', leaderboardRoutes);
 app.use('/api/listing-fees', listingFeeRoutes);
 app.use('/api/found-items', foundItemsRouter);
+app.use('/api/moderation', moderationRoutes); // reports and blocks
 console.log('✅ Found Items routes registered at /api/found-items');
 
 const hotspotActive = isHotspotEnabled();
 console.log(`📡 Hotspot feature status: ${hotspotActive ? 'ENABLED' : 'DISABLED (Protected via hotspotFeatureGuard)'}`);
 
+// Hotspot requests carry positions, so they are not logged.
 app.use('/api/hotspot', hotspotFeatureGuard);
-app.use('/api/hotspot', (req, _res, next) => {
-  console.log(`📡 [hotspot] ${req.method} ${req.originalUrl}`);
-  next();
-});
 app.use('/api/hotspot', hotspotRoutes);
 console.log('✅ Hotspot routes registered at /api/hotspot (guarded by hotspotFeatureGuard)');
 
@@ -245,6 +221,9 @@ app.use(errorSanitizer);
   try {
     console.log('🚀 Starting Unyva backend server...');
 
+    // Refuse to run with a missing or placeholder login secret.
+    assertAuthConfig();
+
     // Initialize database tables
     console.log('📊 Initializing database...');
     await initializeDatabase();
@@ -264,6 +243,9 @@ app.use(errorSanitizer);
           console.error('Error in notification cleanup job:', error);
         }
       }, 24 * 60 * 60 * 1000); // Run daily
+
+      // Award last week's thrones automatically (checks hourly, runs once a week).
+      startThroneJob();
 
       // Rebuild the Hotspot coverage map every few minutes (only when enabled).
       if (isHotspotEnabled()) {
@@ -293,6 +275,7 @@ const shutdown = async (signal: 'SIGTERM' | 'SIGINT') => {
   }
   stopCoverageJob();
   stopAsnDatabaseUpdates();
+  stopThroneJob();
 
   if (!server) {
     await pool.end();
@@ -323,11 +306,3 @@ process.on('unhandledRejection', (reason, promise) => {
   console.error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
   if (process.env.NODE_ENV === 'production') process.exit(1);
 });
-
-// Database config check
-console.log('Database config check:');
-console.log('DB_HOST:', process.env.DB_HOST);
-console.log('DB_PORT:', process.env.DB_PORT);
-console.log('DB_NAME:', process.env.DB_NAME);
-console.log('DB_USER:', process.env.DB_USER);
-console.log('DATABASE_URL exists:', !!process.env.DATABASE_URL);

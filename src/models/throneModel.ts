@@ -39,287 +39,265 @@ export interface UserThroneHistory {
   week_label: string;
 }
 
+/** "2026-11-30" from a local-midnight Date (weeks start Monday 00:00 server time). */
+const ymd = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+/** The week as [start, next Monday): the whole of Sunday counts. */
+const weekBounds = (weekStart: Date): [string, string] => {
+  const next = new Date(weekStart);
+  next.setDate(weekStart.getDate() + 7);
+  return [ymd(weekStart), ymd(next)];
+};
+
+/**
+ * Rows from one data source. A table or column this database does not have
+ * (older or newer schema) skips that source instead of failing every throne.
+ */
+async function sourceRows(label: string, sql: string, params: unknown[]): Promise<any[]> {
+  try {
+    return (await pool.query(sql, params)).rows;
+  } catch (err: any) {
+    if (err?.code === '42P01' || err?.code === '42703') {
+      console.warn(`[thrones] Skipping ${label}: ${err.message}`);
+      return [];
+    }
+    throw err;
+  }
+}
+
+/** Adds rows of { student_id, n } into a running total, weighted. */
+function addScores(totals: Map<string, number>, rows: any[], weight = 1): void {
+  for (const row of rows) {
+    if (row.student_id == null) continue; // deleted accounts
+    const id = String(row.student_id);
+    totals.set(id, (totals.get(id) ?? 0) + Number(row.n) * weight);
+  }
+}
+
+/** Highest score; ties go to the lower student ID so the result is stable. */
+function topScorer(totals: Map<string, number>): { studentId: string; score: number } | null {
+  let best: { studentId: string; score: number } | null = null;
+  for (const [studentId, score] of totals) {
+    if (score <= 0) continue;
+    if (!best || score > best.score || (score === best.score && studentId < best.studentId)) {
+      best = { studentId, score };
+    }
+  }
+  return best;
+}
+
 export class ThroneModel {
-  // Calculate and save thrones for a specific week
+  // Calculate and save thrones for a specific week. Each throne type is
+  // worked out on its own, so one failing does not cost the others.
   static async calculateWeeklyThrones(weekStart: Date): Promise<Throne[]> {
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
+    const thrones: Throne[] = [];
+    const calculations: Array<[string, (w: Date) => Promise<Throne[]>]> = [
+      ['top_seller', (w) => this.calculateTopSellerThrone(w)],
+      ['most_trusted_seller', (w) => this.calculateMostTrustedSellerThrone(w)],
+      ['most_followed_student', (w) => this.calculateMostFollowedStudentThrone(w)],
+      ['most_active_student', (w) => this.calculateMostActiveStudentThrone(w)],
+    ];
 
-    try {
-      const thrones: Throne[] = [];
-
-      // Calculate each throne type
-      const topSellerThrones = await this.calculateTopSellerThrone(weekStart);
-      const trustedSellerThrones = await this.calculateMostTrustedSellerThrone(weekStart);
-      const followedStudentThrones = await this.calculateMostFollowedStudentThrone(weekStart);
-      const activeStudentThrones = await this.calculateMostActiveStudentThrone(weekStart);
-
-      // Combine all throne results
-      thrones.push(...topSellerThrones, ...trustedSellerThrones, ...followedStudentThrones, ...activeStudentThrones);
-
-      return thrones;
-    } catch (error) {
-      console.error('Error calculating weekly thrones:', error);
-      throw error;
+    const failures: string[] = [];
+    for (const [name, calculate] of calculations) {
+      try {
+        thrones.push(...(await calculate(weekStart)));
+      } catch (error: any) {
+        failures.push(name);
+        console.error(`[thrones] ${name} failed for the week of ${ymd(weekStart)}:`, error?.message ?? error);
+      }
     }
+
+    if (failures.length === calculations.length) {
+      throw new Error(`Every throne calculation failed (${failures.join(', ')})`);
+    }
+    return thrones;
   }
 
-  // Calculate Top Seller Throne (orders + deliveries + meetups)
+  /** Saves the winner of one throne type for a week (once: a second run changes nothing). */
+  static async awardThrone(typeName: string, weekStart: Date, studentId: string, points: number): Promise<Throne[]> {
+    const throneTypeId = await this.getThroneTypeId(typeName);
+    // ON CONFLICT without a target works with whichever unique rule the table
+    // has: (throne_type_id, week_start) after migration 056, or the older
+    // (student_id, week_start), where a student already holding a throne that
+    // week keeps just that one.
+    const result = await pool.query(
+      `INSERT INTO thrones (student_id, throne_type_id, week_start, points_earned)
+       SELECT $1, $2, $3::date, $4
+        WHERE NOT EXISTS (SELECT 1 FROM thrones WHERE throne_type_id = $2 AND week_start = $3::date)
+       ON CONFLICT DO NOTHING
+       RETURNING *`,
+      [studentId, throneTypeId, ymd(weekStart), Math.max(1, Math.round(points))]
+    );
+    return result.rows;
+  }
+
+  // Top Seller: most completed deals in the week (delivered orders, plus
+  // completed deliveries whose order is not already counted).
   static async calculateTopSellerThrone(weekStart: Date): Promise<Throne[]> {
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
+    const [from, to] = weekBounds(weekStart);
+    const totals = new Map<string, number>();
 
-    const query = `
-      SELECT
-        seller_id as student_id,
-        COUNT(*) as points_earned
-      FROM (
-        -- Completed orders
-        SELECT seller_id, created_at FROM orders
-        WHERE status = 'delivered'
-        AND created_at >= $1 AND created_at <= $2
-
-        UNION ALL
-
-        -- Completed deliveries
-        SELECT seller_id, created_at FROM deliveries
-        WHERE status = 'completed'
-        AND created_at >= $1 AND created_at <= $2
-
-        -- TODO: Add meetups when meetup tracking is implemented
-      ) transactions
-      GROUP BY seller_id
-      HAVING COUNT(*) >= 1
-      ORDER BY points_earned DESC
-      LIMIT 1
-    `;
-
-    try {
-      const result = await pool.query(query, [weekStart, weekEnd]);
-
-      if (result.rows.length === 0) return [];
-
-      const winner = result.rows[0];
-      const throneTypeId = await this.getThroneTypeId('top_seller');
-
-      const insertQuery = `
-        INSERT INTO thrones (student_id, throne_type_id, week_start, points_earned)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (student_id, throne_type_id, week_start) DO NOTHING
-        RETURNING *
-      `;
-
-      const insertResult = await pool.query(insertQuery, [
-        winner.student_id,
-        throneTypeId,
-        weekStart,
-        winner.points_earned
-      ]);
-
-      return insertResult.rows;
-    } catch (error) {
-      console.error('Error calculating top seller throne:', error);
-      throw error;
-    }
-  }
-
-  // Calculate Most Trusted Seller Throne
-  static async calculateMostTrustedSellerThrone(weekStart: Date): Promise<Throne[]> {
-    const query = `
-      SELECT
-        seller_id as student_id,
-        AVG(rating) as avg_rating,
-        COUNT(*) as review_count
-      FROM (
-        SELECT
-          p.student_id as seller_id,
-          pr.rating,
-          pr.created_at
-        FROM product_reviews pr
-        JOIN products p ON pr.product_id = p.id
-
-        UNION ALL
-
-        SELECT
-          sb.provider_id as seller_id,
-          sr.rating,
-          sr.created_at
-        FROM service_reviews sr
-        JOIN service_bookings sb ON sr.booking_id = sb.id
-      ) reviews
-      GROUP BY seller_id
-      HAVING COUNT(*) >= 3
-      ORDER BY avg_rating DESC
-      LIMIT 1
-    `;
-
-    try {
-      const result = await pool.query(query, []);
-
-      if (result.rows.length === 0) return [];
-
-      const winner = result.rows[0];
-      const throneTypeId = await this.getThroneTypeId('most_trusted_seller');
-
-      const insertQuery = `
-        INSERT INTO thrones (student_id, throne_type_id, week_start, points_earned)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (student_id, throne_type_id, week_start) DO NOTHING
-        RETURNING *
-      `;
-
-      const insertResult = await pool.query(insertQuery, [
-        winner.student_id,
-        throneTypeId,
-        weekStart,
-        Math.round(winner.avg_rating * 100) // Store as integer (e.g., 475 for 4.75)
-      ]);
-
-      return insertResult.rows;
-    } catch (error) {
-      console.error('Error calculating most trusted seller throne:', error);
-      throw error;
-    }
-  }
-
-  // Calculate Most Followed Student Throne
-  static async calculateMostFollowedStudentThrone(weekStart: Date): Promise<Throne[]> {
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
-
-    const query = `
-      SELECT
-        following_id as student_id,
-        COUNT(*) as points_earned
-      FROM follows
-      WHERE created_at >= $1 AND created_at <= $2
-      GROUP BY following_id
-      HAVING COUNT(*) >= 1
-      ORDER BY points_earned DESC
-      LIMIT 1
-    `;
-
-    try {
-      const result = await pool.query(query, [weekStart, weekEnd]);
-
-      if (result.rows.length === 0) return [];
-
-      const winner = result.rows[0];
-      const throneTypeId = await this.getThroneTypeId('most_followed_student');
-
-      const insertQuery = `
-        INSERT INTO thrones (student_id, throne_type_id, week_start, points_earned)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (student_id, throne_type_id, week_start) DO NOTHING
-        RETURNING *
-      `;
-
-      const insertResult = await pool.query(insertQuery, [
-        winner.student_id,
-        throneTypeId,
-        weekStart,
-        winner.points_earned
-      ]);
-
-      return insertResult.rows;
-    } catch (error) {
-      console.error('Error calculating most followed student throne:', error);
-      throw error;
-    }
-  }
-
-  // Calculate Most Active Student Throne
-  static async calculateMostActiveStudentThrone(weekStart: Date): Promise<Throne[]> {
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
-
-    const query = `
-      WITH activity_scores AS (
-        -- Product views (weight: 0.3)
-        SELECT
-          pv.student_id,
-          COUNT(*) * 0.3 as view_score
-        FROM product_views pv
-        JOIN products p ON pv.product_id = p.id
-        WHERE pv.viewed_at >= $1 AND pv.viewed_at <= $2
-        GROUP BY pv.student_id
-
-        UNION ALL
-
-        -- Service bookings received (weight: 0.3)
-        SELECT
-          sb.provider_id as student_id,
-          COUNT(*) * 0.3 as booking_score
-        FROM service_bookings sb
-        WHERE sb.created_at >= $1 AND sb.created_at <= $2
-        GROUP BY sb.provider_id
-
-        UNION ALL
-
-        -- Orders placed as buyer (weight: 0.2)
-        SELECT
-          o.customer_id as student_id,
-          COUNT(*) * 0.2 as order_score
-        FROM orders o
-        WHERE o.created_at >= $1 AND o.created_at <= $2
-        GROUP BY o.customer_id
-
-        UNION ALL
-
-        -- Reviews written (weight: 0.2)
-        SELECT
-          pr.student_id,
-          COUNT(*) * 0.2 as review_score
-        FROM product_reviews pr
-        WHERE pr.created_at >= $1 AND pr.created_at <= $2
-        GROUP BY pr.student_id
-
-        UNION ALL
-
-        SELECT
-          sr.customer_id as student_id,
-          COUNT(*) * 0.2 as review_score
-        FROM service_reviews sr
-        WHERE sr.created_at >= $1 AND sr.created_at <= $2
-        GROUP BY sr.customer_id
+    addScores(
+      totals,
+      await sourceRows(
+        'delivered orders',
+        `SELECT seller_id AS student_id, COUNT(*)::int AS n
+           FROM orders
+          WHERE status = 'delivered' AND created_at >= $1::date AND created_at < $2::date
+          GROUP BY seller_id`,
+        [from, to]
       )
-      SELECT
-        student_id,
-        SUM(COALESCE(view_score, 0) + COALESCE(booking_score, 0) + COALESCE(order_score, 0) + COALESCE(review_score, 0)) as total_score
-      FROM activity_scores
-      GROUP BY student_id
-      HAVING SUM(COALESCE(view_score, 0) + COALESCE(booking_score, 0) + COALESCE(order_score, 0) + COALESCE(review_score, 0)) > 0
-      ORDER BY total_score DESC
-      LIMIT 1
-    `;
+    );
+    addScores(
+      totals,
+      await sourceRows(
+        'completed deliveries',
+        `SELECT d.seller_id AS student_id, COUNT(*)::int AS n
+           FROM deliveries d
+          WHERE d.status = 'completed' AND d.created_at >= $1::date AND d.created_at < $2::date
+            AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = d.order_id AND o.status = 'delivered')
+          GROUP BY d.seller_id`,
+        [from, to]
+      )
+    );
 
-    try {
-      const result = await pool.query(query, [weekStart, weekEnd]);
+    const winner = topScorer(totals);
+    return winner ? this.awardThrone('top_seller', weekStart, winner.studentId, winner.score) : [];
+  }
 
-      if (result.rows.length === 0) return [];
+  // Most Trusted Seller: highest average rating over all their product and
+  // service reviews, with at least 3 reviews. Points are the average x 100.
+  static async calculateMostTrustedSellerThrone(weekStart: Date): Promise<Throne[]> {
+    const sums = new Map<string, { total: number; count: number }>();
+    const add = (rows: any[]) => {
+      for (const row of rows) {
+        if (row.student_id == null) continue;
+        const id = String(row.student_id);
+        const current = sums.get(id) ?? { total: 0, count: 0 };
+        current.total += Number(row.total);
+        current.count += Number(row.count);
+        sums.set(id, current);
+      }
+    };
 
-      const winner = result.rows[0];
-      const throneTypeId = await this.getThroneTypeId('most_active_student');
+    add(
+      await sourceRows(
+        'product reviews',
+        `SELECT p.student_id, SUM(pr.rating)::int AS total, COUNT(*)::int AS count
+           FROM product_reviews pr
+           JOIN products p ON p.id = pr.product_id
+          WHERE pr.rating BETWEEN 1 AND 5 AND pr.student_id IS DISTINCT FROM p.student_id
+          GROUP BY p.student_id`,
+        []
+      )
+    );
+    add(
+      await sourceRows(
+        'service reviews',
+        `SELECT COALESCE(sr.provider_id, s.student_id) AS student_id, SUM(sr.rating)::int AS total, COUNT(*)::int AS count
+           FROM service_reviews sr
+           LEFT JOIN services s ON s.id = sr.service_id
+          WHERE sr.rating BETWEEN 1 AND 5
+          GROUP BY COALESCE(sr.provider_id, s.student_id)`,
+        []
+      )
+    );
 
-      const insertQuery = `
-        INSERT INTO thrones (student_id, throne_type_id, week_start, points_earned)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (student_id, throne_type_id, week_start) DO NOTHING
-        RETURNING *
-      `;
-
-      const insertResult = await pool.query(insertQuery, [
-        winner.student_id,
-        throneTypeId,
-        weekStart,
-        Math.round(winner.total_score)
-      ]);
-
-      return insertResult.rows;
-    } catch (error) {
-      console.error('Error calculating most active student throne:', error);
-      throw error;
+    let best: { studentId: string; avg: number; count: number } | null = null;
+    for (const [studentId, { total, count }] of sums) {
+      if (count < 3) continue;
+      const avg = total / count;
+      if (
+        !best ||
+        avg > best.avg ||
+        (avg === best.avg && (count > best.count || (count === best.count && studentId < best.studentId)))
+      ) {
+        best = { studentId, avg, count };
+      }
     }
+    return best ? this.awardThrone('most_trusted_seller', weekStart, best.studentId, best.avg * 100) : [];
+  }
+
+  // Most Followed Student: most new followers gained in the week.
+  static async calculateMostFollowedStudentThrone(weekStart: Date): Promise<Throne[]> {
+    const [from, to] = weekBounds(weekStart);
+    const totals = new Map<string, number>();
+    addScores(
+      totals,
+      await sourceRows(
+        'new followers',
+        `SELECT following_id AS student_id, COUNT(*)::int AS n
+           FROM follows
+          WHERE created_at >= $1::date AND created_at < $2::date
+          GROUP BY following_id`,
+        [from, to]
+      )
+    );
+    const winner = topScorer(totals);
+    return winner ? this.awardThrone('most_followed_student', weekStart, winner.studentId, winner.score) : [];
+  }
+
+  // Most Active Student: weighted activity in the week
+  //   product views 0.3 · service bookings received 0.3 · orders placed 0.2 · reviews written 0.2
+  static async calculateMostActiveStudentThrone(weekStart: Date): Promise<Throne[]> {
+    const [from, to] = weekBounds(weekStart);
+    const totals = new Map<string, number>();
+
+    addScores(
+      totals,
+      await sourceRows(
+        'product views',
+        `SELECT student_id, COUNT(*)::int AS n FROM product_views
+          WHERE viewed_at >= $1::date AND viewed_at < $2::date GROUP BY student_id`,
+        [from, to]
+      ),
+      0.3
+    );
+    addScores(
+      totals,
+      await sourceRows(
+        'service bookings',
+        `SELECT provider_id AS student_id, COUNT(*)::int AS n FROM service_bookings
+          WHERE created_at >= $1::date AND created_at < $2::date GROUP BY provider_id`,
+        [from, to]
+      ),
+      0.3
+    );
+    addScores(
+      totals,
+      await sourceRows(
+        'orders placed',
+        `SELECT customer_id AS student_id, COUNT(*)::int AS n FROM orders
+          WHERE created_at >= $1::date AND created_at < $2::date GROUP BY customer_id`,
+        [from, to]
+      ),
+      0.2
+    );
+    addScores(
+      totals,
+      await sourceRows(
+        'product reviews written',
+        `SELECT student_id, COUNT(*)::int AS n FROM product_reviews
+          WHERE created_at >= $1::date AND created_at < $2::date GROUP BY student_id`,
+        [from, to]
+      ),
+      0.2
+    );
+    addScores(
+      totals,
+      await sourceRows(
+        'service reviews written',
+        `SELECT customer_id AS student_id, COUNT(*)::int AS n FROM service_reviews
+          WHERE created_at >= $1::date AND created_at < $2::date GROUP BY customer_id`,
+        [from, to]
+      ),
+      0.2
+    );
+
+    const winner = topScorer(totals);
+    return winner ? this.awardThrone('most_active_student', weekStart, winner.studentId, winner.score) : [];
   }
 
   // Helper function to get throne type ID
@@ -397,12 +375,12 @@ export class ThroneModel {
       FROM thrones t
       JOIN throne_types tt ON t.throne_type_id = tt.id
       JOIN students s ON t.student_id = s.student_id
-      WHERE t.week_start = $1
+      WHERE t.week_start = $1::date
       ORDER BY t.throne_type_id
     `;
 
     try {
-      const result = await pool.query(query, [weekStart]);
+      const result = await pool.query(query, [ymd(weekStart)]);
       return result.rows.map(row => {
         const wkStart = row.week_start instanceof Date ? row.week_start : new Date(row.week_start);
         const wkEnd = row.week_end ? (row.week_end instanceof Date ? row.week_end : new Date(row.week_end)) : null;
@@ -504,8 +482,8 @@ export class ThroneModel {
 
   // Check if thrones have been calculated for a specific week
   static async areThronesCalculatedForWeek(weekStart: Date): Promise<boolean> {
-    const query = 'SELECT COUNT(*) as count FROM thrones WHERE week_start = $1';
-    const result = await pool.query(query, [weekStart]);
+    const query = 'SELECT COUNT(*) as count FROM thrones WHERE week_start = $1::date';
+    const result = await pool.query(query, [ymd(weekStart)]);
     return parseInt(result.rows[0].count) > 0;
   }
 

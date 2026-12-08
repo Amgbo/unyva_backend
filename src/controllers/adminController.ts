@@ -1,6 +1,11 @@
 import { Request, Response } from 'express';
 import { deliveryCodeManager } from '../utils/DeliveryCodeManager.js';
-import { getAllDeleteAccountRequests, updateDeleteAccountRequestStatus } from '../models/deleteAccountModel.js';
+import {
+  getAllDeleteAccountRequests,
+  getDeleteAccountRequestById,
+  updateDeleteAccountRequestStatus,
+} from '../models/deleteAccountModel.js';
+import { deleteStudentAccount, findStudentIdForDeletion } from '../services/accountDeletionService.js';
 
 // GET /api/admin/delivery-codes - Get all delivery codes (Admin only)
 export const getDeliveryCodes = async (req: any, res: Response): Promise<void> => {
@@ -179,10 +184,42 @@ export const updateDeleteAccountRequestAdmin = async (req: any, res: Response): 
       return;
     }
 
-    console.log(`🔄 Updating delete account request ${id} to status: ${status}`);
-  // If status is approved, actually delete the student account if (status === 'approved') { console.log(`🗑️ Deleting student account for request ${id}: ${updatedRequest.student_id_or_email}`);  try { // Try to find the student by student_id first, then by email let studentToDelete = updatedRequest.student_id_or_email;  // If it looks like an email, we need to find the student_id if (studentToDelete.includes('@')) { // This is a simplified approach - in production you'd query the database // For now, we'll assume the student_id_or_email field contains the student_id console.log('⚠️ Email-based deletion not fully implemented - assuming student_id_or_email contains student_id'); }  const deletionSuccess = await deleteStudentAccount(studentToDelete);  if (deletionSuccess) { console.log(`✅ Student account ${studentToDelete} deleted successfully`);  // Delete the request record itself await deleteDeleteAccountRequest(parseInt(id)); console.log(`🗑️ Delete account request ${id} cleaned up`); } else { console.log(`❌ Failed to delete student account ${studentToDelete}`); // Don't fail the whole operation, but log the issue } } catch (deleteError) { console.error('❌ Error during account deletion:', deleteError); // Don't fail the whole operation for account deletion errors } }
+    const requestId = Number.parseInt(id, 10);
+    if (!Number.isInteger(requestId)) {
+      res.status(400).json({ error: 'Invalid request id' });
+      return;
+    }
 
-    const updatedRequest = await updateDeleteAccountRequestStatus(parseInt(id), status);
+    // Approving deletes the account for real (website requests come from people
+    // who can no longer use the app). The request is only marked approved once
+    // the account is gone.
+    if (status === 'approved') {
+      const request = await getDeleteAccountRequestById(requestId);
+      if (!request) {
+        res.status(404).json({ error: 'Delete account request not found' });
+        return;
+      }
+      if (request.status !== 'approved') {
+        const target = await findStudentIdForDeletion(request.student_id_or_email);
+        if (!target) {
+          res.status(404).json({
+            error: `No single account matches "${request.student_id_or_email}". Check the ID or email with the person, then try again.`,
+          });
+          return;
+        }
+        const deletion = await deleteStudentAccount(target);
+        if (!deletion.ok && deletion.reason === 'linked_records') {
+          res.status(409).json({
+            error: 'The account is still linked to other records and was not deleted. Run migration 053, then approve again.',
+            detail: deletion.detail,
+          });
+          return;
+        }
+        // 'not_found' here means it was deleted in the meantime: approve the request.
+      }
+    }
+
+    const updatedRequest = await updateDeleteAccountRequestStatus(requestId, status);
 
     if (!updatedRequest) {
       res.status(404).json({

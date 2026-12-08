@@ -33,6 +33,11 @@ export const getAllDeleteAccountRequests = async (): Promise<DeleteAccountReques
   return result.rows;
 };
 
+export const getDeleteAccountRequestById = async (id: number): Promise<DeleteAccountRequest | null> => {
+  const result = await pool.query('SELECT * FROM delete_account_requests WHERE id = $1', [id]);
+  return result.rows[0] || null;
+};
+
 export const updateDeleteAccountRequestStatus = async (
   id: number,
   status: 'pending' | 'approved' | 'rejected'

@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "type": "module",
   "main": "dist/index.js",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "nodemon --watch src --exec tsx src/index.ts",
     "dev:simple": "tsx src/index.ts",
@@ -11,11 +14,13 @@
     "check-db": "tsx check-students-table.ts",
     "test-registration": "tsx test-student-registration.ts",
     "test:hotspot": "tsx --test \"tests/hotspot/**/*.test.ts\"",
+    "test:auth": "tsx --test \"tests/auth/**/*.test.ts\"",
     "asn:update": "tsx scripts/update-asn-db.ts",
-    "places:fetch": "tsx scripts/fetch-campus-places.ts"
+    "places:fetch": "tsx scripts/fetch-campus-places.ts",
+    "id-cards:private": "tsx scripts/make-id-cards-private.ts",
+    "sms:test": "tsx scripts/send-test-sms.ts"
   },
   "dependencies": {
-    "@expo/ngrok": "^4.1.3",
     "@types/bcrypt": "^5.0.2",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.3",
@@ -25,7 +30,7 @@
     "@types/nodemailer": "^7.0.2",
     "@types/pg": "^8.15.4",
     "axios": "^1.13.2",
-    "bcrypt": "^5.1.1",
+    "bcrypt": "^6.0.0",
     "cors": "^2.8.5",
     "dotenv": "^17.0.1",
     "expo-server-sdk": "^4.0.0",
@@ -36,7 +41,7 @@
     "maxmind": "^5.1.0",
     "multer": "^2.0.2",
     "node-fetch": "^2.7.0",
-    "nodemailer": "^7.0.12",
+    "nodemailer": "^10.6.4",
     "pg": "^8.16.3",
     "zod": "^3.25.73"
   },

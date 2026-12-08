@@ -13,6 +13,33 @@ const PAYSTACK_WEBHOOK_SECRET = process.env.PAYSTACK_WEBHOOK_SECRET;
 
 const SUBSCRIPTION_DAYS = 30;
 
+/** The monthly subscription price in pesewas (default GH₵5). The server decides it, never the app. */
+const subscriptionAmountPesewas = (): number => {
+  const configured = Number(process.env.PAYMENT_AMOUNT_PESAWAS || '500');
+  return Number.isFinite(configured) && configured > 0 ? Math.round(configured) : 500;
+};
+
+/** The parts of a Paystack transaction the app may see (no card or customer details). */
+export const publicTransaction = (data: any) => ({
+  reference: data?.reference ?? null,
+  status: data?.status ?? null,
+  amount: data?.amount ?? null,
+  currency: data?.currency ?? null,
+  paid_at: data?.paid_at ?? data?.paidAt ?? null,
+});
+
+/**
+ * Whether a Paystack transaction paid the full subscription price in cedis.
+ * Also accepts the price x100, which older code treated as a possible
+ * scaling mix-up (paying more is never a problem).
+ */
+const paidFullSubscription = (amount: unknown, currency: unknown): boolean => {
+  const expected = subscriptionAmountPesewas();
+  const paid = Number(amount);
+  const cur = currency == null || currency === '' ? 'GHS' : String(currency).toUpperCase();
+  return cur === 'GHS' && Number.isFinite(paid) && (paid === expected || paid === expected * 100);
+};
+
 const daysSince = (date: Date | string): number =>
   Math.floor((Date.now() - new Date(date).getTime()) / (1000 * 60 * 60 * 24));
 
@@ -64,7 +91,7 @@ const applySubscriptionPayment = async (
 
 export const initializePayment = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { email, amount } = req.body ?? {}; // amount in pesewas
+    const { email } = req.body ?? {};
     // Always bind the transaction to the authenticated user, never the request body.
     const student_id = String(req.user?.id ?? '');
     if (!student_id) {
@@ -72,13 +99,15 @@ export const initializePayment = async (req: AuthRequest, res: Response): Promis
       return;
     }
 
-    if (!email || !amount) {
-      console.warn('❌ Payment init failed: missing email or amount');
-      res.status(400).json({ error: 'Email and amount are required' });
+    if (!email) {
+      console.warn('❌ Payment init failed: missing email');
+      res.status(400).json({ error: 'Email is required' });
       return;
     }
 
-    console.log(`📍 Initializing payment - student: ${student_id}, email: ${email}, amount: ${amount} pesewas`);
+    // The price comes from the server; an amount sent by the app is ignored.
+    const amount = subscriptionAmountPesewas();
+    console.log(`📍 Initializing subscription payment - student: ${student_id}, amount: ${amount} pesewas`);
 
     // Initialize payment with Paystack
     const baseUrl = process.env.BASE_URL || (process.env.NODE_ENV === 'production'
@@ -88,9 +117,11 @@ export const initializePayment = async (req: AuthRequest, res: Response): Promis
     const response = await axios.post('https://api.paystack.co/transaction/initialize', {
       email,
       amount,
+      currency: 'GHS',
       callback_url: `${baseUrl}/payment-success`,
       metadata: {
         student_id,
+        purpose: 'subscription',
       },
     }, {
       headers: {
@@ -175,22 +206,12 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
     }
 
     if (data.status === 'success') {
-      // Additional safety checks: ensure the transaction amount and metadata match expectations
-      const EXPECTED_AMOUNT = Number(process.env.PAYMENT_AMOUNT_PESAWAS || '500'); // default 500 pesewas = GH¢5
-
-      // Normalize amount from Paystack (may be string or number, and sometimes scaled)
-      const txnAmount = Number(data.amount);
-      if (Number.isNaN(txnAmount)) {
-        console.warn(`❌ Unable to parse transaction amount - student: ${student_id}, ref: ${reference}, raw: ${data.amount}`);
-        res.status(400).json({ success: false, message: 'Invalid transaction amount', transaction: data });
-        return;
-      }
-
-      // Accept either exact match in pesewas, or match when scaled (defensive)
-      const amountMatches = txnAmount === EXPECTED_AMOUNT || txnAmount === EXPECTED_AMOUNT * 100;
-      if (!amountMatches) {
-        console.warn(`❌ Amount mismatch - student: ${student_id}, ref: ${reference}, expected: ${EXPECTED_AMOUNT} (or ${EXPECTED_AMOUNT * 100}), got: ${txnAmount}`);
-        res.status(400).json({ success: false, message: 'Payment amount does not match expected value', transaction: data });
+      // The transaction must have paid the full subscription price in cedis.
+      if (!paidFullSubscription(data.amount, data.currency)) {
+        console.warn(
+          `❌ Amount mismatch - student: ${student_id}, ref: ${reference}, expected: ${subscriptionAmountPesewas()} GHS, got: ${data.amount} ${data.currency}`
+        );
+        res.status(400).json({ success: false, message: 'Payment amount does not match the subscription price' });
         return;
       }
 
@@ -198,7 +219,7 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
       const metadataStudentId = data.metadata?.student_id ?? data.metadata?.studentId ?? null;
       if (metadataStudentId && String(metadataStudentId) !== String(student_id)) {
         console.warn(`❌ Metadata mismatch - student: ${student_id}, ref: ${reference}, metadata student_id: ${metadataStudentId}`);
-        res.status(400).json({ success: false, message: 'Payment metadata student_id mismatch', transaction: data });
+        res.status(400).json({ success: false, message: 'Payment metadata student_id mismatch', transaction: publicTransaction(data) });
         return;
       }
 
@@ -227,7 +248,7 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
               success: true,
               message: 'Payment already verified',
               student_id,
-              transaction: data,
+              transaction: publicTransaction(data),
             });
           } else {
             // An older payment that was already used for a past month.
@@ -246,7 +267,7 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
           success: true,
           message: 'Payment verified and student updated',
           student: applied.student,
-          transaction: data,
+          transaction: publicTransaction(data),
         });
       } catch (error) {
         await client.query('ROLLBACK');
@@ -258,7 +279,7 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
       res.status(400).json({
         success: false,
         message: 'Payment verification failed',
-        transaction: data,
+        transaction: publicTransaction(data),
       });
     }
   } catch (error) {
@@ -344,14 +365,16 @@ export const handleWebhook = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    // Ensure webhook secret is configured
-    if (!PAYSTACK_WEBHOOK_SECRET) {
-      console.error('PAYSTACK_WEBHOOK_SECRET is not configured. Rejecting webhook.');
-      res.status(500).json({ error: 'Webhook secret not configured' });
+    // Paystack signs webhooks with the account's secret key (it has no separate
+    // webhook secret). PAYSTACK_WEBHOOK_SECRET is still accepted in case it was
+    // set to that same key.
+    const signingKeys = [PAYSTACK_SECRET_KEY, PAYSTACK_WEBHOOK_SECRET].filter((key): key is string => Boolean(key));
+    if (signingKeys.length === 0) {
+      console.error('PAYSTACK_SECRET_KEY is not configured. Rejecting webhook.');
+      res.status(500).json({ error: 'Payment configuration not available' });
       return;
     }
 
-    // Verify webhook signature
     const signature = (req.headers['x-paystack-signature'] || req.headers['x-paystack_signature']) as string | undefined;
     if (!signature) {
       console.warn('Missing Paystack signature header');
@@ -359,13 +382,12 @@ export const handleWebhook = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const hash = crypto.createHmac('sha512', PAYSTACK_WEBHOOK_SECRET)
-      .update(rawBody)
-      .digest('hex');
-
-    const hashBuf = Buffer.from(hash, 'utf8');
     const sigBuf = Buffer.from(String(signature), 'utf8');
-    if (hashBuf.length !== sigBuf.length || !crypto.timingSafeEqual(hashBuf, sigBuf)) {
+    const signedByPaystack = signingKeys.some((key) => {
+      const hashBuf = Buffer.from(crypto.createHmac('sha512', key).update(rawBody).digest('hex'), 'utf8');
+      return hashBuf.length === sigBuf.length && crypto.timingSafeEqual(hashBuf, sigBuf);
+    });
+    if (!signedByPaystack) {
       console.warn('Invalid Paystack webhook signature');
       res.sendStatus(401);
       return;
@@ -382,6 +404,16 @@ export const handleWebhook = async (req: Request, res: Response): Promise<void> 
 
     // Handle charge.success event
     if (event.event === 'charge.success') {
+      // The payment is started in the app/web page, so its amount cannot be
+      // trusted: only a full-price payment in cedis counts as a subscription.
+      if (!paidFullSubscription(event.data?.amount, event.data?.currency)) {
+        console.warn(
+          `Webhook ignored: ref ${event.data?.reference} paid ${event.data?.amount} ${event.data?.currency}, not the subscription price`
+        );
+        res.status(200).json({ status: 'ignored', message: 'Amount does not match the subscription price' });
+        return;
+      }
+
       const email = event.data?.customer?.email || null;
       const rawStudentId = event.data?.metadata?.student_id ?? event.data?.metadata?.studentId ?? null;
       const studentId = rawStudentId ? String(rawStudentId) : null;
