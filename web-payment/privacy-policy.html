@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Unyva – Privacy Policy</title>
+    <meta name="description" content="Privacy Policy for the Unyva mobile app: what data we collect, why, who we share it with, how long we keep it and how to delete it.">
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
@@ -44,9 +45,10 @@
         }
         p {
             margin-bottom: 15px;
-            color: #64748b;
+            color: #475569;
             font-size: 16px;
         }
+        a { color: #b45309; }
         .highlight {
             background-color: #fef3c7;
             border-left: 4px solid #f59e0b;
@@ -64,7 +66,24 @@
         }
         li {
             margin-bottom: 8px;
-            color: #64748b;
+            color: #475569;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-bottom: 20px;
+            font-size: 15px;
+        }
+        th, td {
+            text-align: left;
+            vertical-align: top;
+            padding: 10px 12px;
+            border: 1px solid #e5e7eb;
+            color: #475569;
+        }
+        th {
+            background-color: #f8fafc;
+            color: #1e293b;
         }
         .contact-info {
             background-color: #f0f9ff;
@@ -73,9 +92,11 @@
             padding: 20px;
             margin-top: 30px;
         }
-        .contact-info h3 {
+        .contact-info h2 {
             color: #0369a1;
             margin-top: 0;
+            border-left: none;
+            padding-left: 0;
         }
         .last-updated {
             text-align: center;
@@ -85,151 +106,203 @@
             padding-top: 20px;
             border-top: 1px solid #e5e7eb;
         }
-        .section {
-            margin-bottom: 40px;
+        @media (max-width: 600px) {
+            .container { padding: 24px 18px; }
+            h1 { font-size: 26px; }
+            h2 { font-size: 20px; }
+            th, td { padding: 8px; font-size: 14px; }
         }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>Privacy Policy</h1>
+        <h1>Unyva Privacy Policy</h1>
 
         <div class="highlight">
-            <p><strong>Effective Date:</strong> December 1, 2025</p>
+            <p><strong>Effective date:</strong> 9 December 2026</p>
         </div>
 
-        <div class="section">
-            <p>Welcome to Unyva ("we," "our," or "us"). We are committed to protecting your privacy and ensuring the security of your personal information. This Privacy Policy explains how we collect, use, disclose, and safeguard your information when you use our mobile application and related services.</p>
-        </div>
+        <p>This Privacy Policy explains how the Unyva mobile app (package name <strong>com.amgbo.unyvaapp</strong> on Google Play, also available on the Apple App Store) and its related services ("Unyva", "we", "our" or "us") collect, use, share, protect, keep and delete your personal information. Unyva is a campus platform for university students. It lets you buy and sell items, offer and book student services, report lost and found items, message other students, and check mobile network quality around campus (Hotspot).</p>
 
-        <h2>1. Information We Collect</h2>
+        <p>By creating an account or using Unyva, you agree to this policy. If you do not agree, please do not use the app.</p>
 
-        <h3>Personal Information</h3>
-        <p>We may collect the following types of personal information:</p>
+        <h2>1. Information we collect</h2>
+
+        <h3>Information you give us</h3>
+        <table>
+            <tr><th>Data</th><th>Why we collect it</th></tr>
+            <tr>
+                <td><strong>Account details:</strong> full name, student ID number, university email address, phone number, gender, hall of residence, university and role. You may also choose to add a room number, programme of study and expected graduation year.</td>
+                <td>To create and run your account, confirm that you are a student, let you sign in and show your name to the students you deal with.</td>
+            </tr>
+            <tr>
+                <td><strong>Password</strong></td>
+                <td>To let you sign in. We store it only as a one-way hash, so we can never read it.</td>
+            </tr>
+            <tr>
+                <td><strong>Phone number</strong></td>
+                <td>To text you a one-time code when you reset your password, and to let buyers, sellers and delivery staff reach you about an order.</td>
+            </tr>
+            <tr>
+                <td><strong>Student ID card photo</strong> (if you upload one)</td>
+                <td>Only to check that you are a student. It is stored privately and is never shown to other users.</td>
+            </tr>
+            <tr>
+                <td><strong>Profile photo</strong> (optional)</td>
+                <td>To show other students who they are dealing with.</td>
+            </tr>
+            <tr>
+                <td><strong>Content you create:</strong> product and service listings with their photos, descriptions and prices, lost and found posts, reviews and ratings, and messages you send to other users</td>
+                <td>To publish your listings and posts, deliver your messages and help students choose who to trust.</td>
+            </tr>
+            <tr>
+                <td><strong>Orders and payments:</strong> items ordered, delivery details, delivery confirmation codes, and payment reference, amount and status</td>
+                <td>To process orders, deliveries, listing fees and subscriptions. Payments are handled by Paystack. We never see or store your full card number, card security code or mobile money PIN.</td>
+            </tr>
+            <tr>
+                <td><strong>Reports and blocks:</strong> content or users you report, the reason you give, and users you block</td>
+                <td>To keep the community safe, review reported content and stop blocked users from contacting you.</td>
+            </tr>
+            <tr>
+                <td><strong>Messages to our team:</strong> your name, email address and message when you contact us or ask us to delete your account</td>
+                <td>To reply to you and handle your request.</td>
+            </tr>
+        </table>
+
+        <h3>Information collected when you use the app</h3>
+        <table>
+            <tr><th>Data</th><th>Why we collect it</th></tr>
+            <tr>
+                <td><strong>Precise location</strong> (Hotspot only, with your permission)</td>
+                <td>When you use Hotspot, the app reads your GPS position to record network quality at that spot and to name the place you are in (for example, a hall or faculty). Location is used <strong>only while the app is open</strong>. It is never collected in the background. Each reading is saved with your account. Other students only see combined results for areas of about 50 metres, never your exact position or who took a reading.</td>
+            </tr>
+            <tr>
+                <td><strong>Network and device information</strong> (Hotspot): mobile network name, connection type, signal strength, speed test results, device model and operating system version</td>
+                <td>To measure and compare network quality around campus.</td>
+            </tr>
+            <tr>
+                <td><strong>Push notification token</strong></td>
+                <td>To send you notifications about messages, orders and your account. You can turn notifications off in your phone settings.</td>
+            </tr>
+            <tr>
+                <td><strong>Technical logs:</strong> IP address, time of each request and error details</td>
+                <td>To keep the service secure, prevent abuse (for example, too many sign-in attempts) and fix problems.</td>
+            </tr>
+        </table>
+
+        <p>Unyva does <strong>not</strong> include third-party advertising or analytics tools, does not use your advertising ID, does not track you across other apps or websites, and does not use cookies in the app.</p>
+
+        <h2>2. Device permissions</h2>
         <ul>
-            <li>Name and contact information (email, phone number)</li>
-            <li>Student ID and academic information</li>
-            <li>Profile pictures and other media you upload</li>
-            <li>Payment information (processed securely through third-party providers)</li>
-            <li>Location information (with your permission)</li>
-            <li>Device information and usage data</li>
+            <li><strong>Camera:</strong> to take photos for listings, posts, your profile or your student ID card. Used only when you choose to take a photo.</li>
+            <li><strong>Photos:</strong> to pick photos you want to upload. Only the photos you select are read.</li>
+            <li><strong>Location (while using the app):</strong> for Hotspot only, as described above.</li>
+            <li><strong>Notifications:</strong> to alert you about messages, orders and account activity.</li>
         </ul>
+        <p>Unyva does not ask for access to your microphone, contacts, call logs, SMS messages or background location. You can withdraw any permission at any time in your phone settings. The rest of the app keeps working, but the feature that needs that permission will not.</p>
 
-        <h3>Usage Information</h3>
-        <p>We automatically collect certain information when you use our app:</p>
+        <h2>3. How we use your information</h2>
         <ul>
-            <li>Device information (model, operating system, unique device identifiers)</li>
-            <li>Log data (IP address, browser type, pages visited)</li>
-            <li>Usage patterns and preferences</li>
-            <li>Crash reports and performance data</li>
+            <li>To create and manage your account and confirm that you are a student</li>
+            <li>To show your listings, services and posts, and to deliver your messages</li>
+            <li>To process orders, deliveries and payments</li>
+            <li>To provide Hotspot network-quality maps and place names</li>
+            <li>To send you service messages, such as password-reset codes, order updates and important account notices</li>
+            <li>To keep Unyva safe by preventing fraud, spam and abuse, reviewing reports and enforcing our Terms</li>
+            <li>To fix problems and improve the app</li>
+            <li>To meet our legal obligations</li>
         </ul>
+        <p>We do not sell your personal information. We do not use it for targeted advertising.</p>
 
-        <h2>2. How We Use Your Information</h2>
-        <p>We use the information we collect for the following purposes:</p>
+        <h2>4. How we share your information</h2>
+
+        <h3>With other Unyva users</h3>
+        <p>Your name, profile photo and the content you publish (listings, services, posts, reviews and ratings) are visible to other signed-in students. If you sell items or offer services, your seller page also shows your email address and phone number so buyers can contact you, for example on WhatsApp. Lost and found posts show the poster's phone number so the owner can get in touch. Messages are visible to the people you send them to. When you place or accept an order, the other party and the delivery staff can see the details they need to complete it, such as your name, phone number and email address. Your student ID card, password and exact Hotspot locations are never shown to other users.</p>
+
+        <h3>With service providers who run Unyva for us</h3>
+        <p>These providers process data only to provide their service to us:</p>
+        <table>
+            <tr><th>Provider</th><th>What they do</th><th>Data involved</th></tr>
+            <tr><td>Railway</td><td>Hosts our servers and database</td><td>All data stored by Unyva</td></tr>
+            <tr><td>ImageKit</td><td>Stores and delivers uploaded images</td><td>Photos you upload, including ID card photos (stored privately)</td></tr>
+            <tr><td>Paystack</td><td>Processes payments</td><td>Payment details you enter with Paystack, plus the amount and your email address</td></tr>
+            <tr><td>Arkesel</td><td>Sends text messages</td><td>Your phone number and the one-time code we text you</td></tr>
+            <tr><td>Expo, Google Firebase Cloud Messaging and Apple Push Notification service</td><td>Deliver push notifications</td><td>Your push token and the notification text</td></tr>
+            <tr><td>Our email delivery provider</td><td>Sends account emails, such as password-reset codes</td><td>Your email address and the email content</td></tr>
+            <tr><td>Google Maps (Android) and Apple Maps (iOS)</td><td>Draw the Hotspot map on your phone</td><td>Map requests made by your device</td></tr>
+        </table>
+
+        <h3>For legal reasons</h3>
+        <p>We may share information if the law requires it, or if it is needed to protect the rights, property or safety of Unyva, our users or the public, or to investigate fraud or abuse.</p>
+
+        <h3>Business transfers</h3>
+        <p>If Unyva is merged, acquired or sells its assets, your information may be transferred to the new owner. That owner must keep protecting it as this policy describes.</p>
+
+        <h2>5. How we protect your information</h2>
         <ul>
-            <li>To provide and maintain our services</li>
-            <li>To process transactions and manage orders</li>
-            <li>To communicate with you about your account and orders</li>
-            <li>To improve our app and develop new features</li>
-            <li>To ensure platform security and prevent fraud</li>
-            <li>To comply with legal obligations</li>
-            <li>To send you marketing communications (with your consent)</li>
+            <li>All data sent between the app and our servers is encrypted with HTTPS.</li>
+            <li>Passwords are stored only as one-way hashes.</li>
+            <li>Password-reset codes are stored as hashes. They expire after 15 minutes and are limited to a few attempts.</li>
+            <li>Student ID card photos are stored privately and can only be seen by authorised Unyva staff.</li>
+            <li>Access to the database and admin tools is limited to authorised staff and requires sign-in.</li>
+            <li>We limit repeated sign-in and reset attempts to block guessing attacks.</li>
         </ul>
+        <p>No system is 100% secure. If we learn of a breach that affects your personal information, we will tell you and the relevant authorities as the law requires.</p>
 
-        <h2>3. Information Sharing and Disclosure</h2>
-        <p>We do not sell, trade, or otherwise transfer your personal information to third parties except in the following circumstances:</p>
+        <h2>6. How long we keep your information</h2>
+        <table>
+            <tr><th>Data</th><th>How long we keep it</th></tr>
+            <tr><td>Account, profile, listings, posts, photos and Hotspot readings</td><td>While your account is active. All of it is deleted when you delete your account.</td></tr>
+            <tr><td>Messages and orders with other users</td><td>When you delete your account, your account is removed from these records. The other person keeps their copy of the conversation or order, no longer linked to you.</td></tr>
+            <tr><td>Payment and transaction records</td><td>Up to 7 years, where tax, accounting or anti-fraud laws require it</td></tr>
+            <tr><td>Password-reset codes</td><td>They stop working after 15 minutes</td></tr>
+            <tr><td>Reports you make or that are made about you</td><td>Until the report is resolved, then for as long as needed to stop repeat abuse</td></tr>
+            <tr><td>Technical logs</td><td>Up to 30 days</td></tr>
+            <tr><td>Backups</td><td>Up to 30 days, after which deleted data is gone from backups too</td></tr>
+            <tr><td>Combined Hotspot coverage statistics</td><td>These do not identify anyone and may be kept to show network quality over time</td></tr>
+        </table>
 
-        <h3>Service Providers</h3>
-        <p>We may share your information with trusted third-party service providers who assist us in operating our app and providing services to you, such as:</p>
+        <h2>7. Deleting your account and data</h2>
+        <p>You can delete your account and personal data at any time:</p>
         <ul>
-            <li>Payment processors (Paystack)</li>
-            <li>Cloud hosting providers</li>
-            <li>Analytics services</li>
-            <li>Customer support tools</li>
+            <li><strong>In the app:</strong> open <strong>Profile</strong>, then <strong>Delete My Account</strong>, and confirm. Your account is deleted straight away.</li>
+            <li><strong>On the web (no app needed):</strong> fill in the form at <a href="https://unyva.up.railway.app/delete-account.html">unyva.up.railway.app/delete-account.html</a>. We confirm the request comes from the account owner and complete it within 30 days.</li>
+            <li><strong>By email:</strong> write to <a href="mailto:bytotips@gmail.com">bytotips@gmail.com</a> from your registered email address.</li>
         </ul>
+        <p>Deletion removes your account details, profile and ID card photos, listings and their photos, posts, Hotspot readings and push token. Only the records listed in section 6 that the law requires us to keep are kept, and only for the time stated.</p>
 
-        <h3>Legal Requirements</h3>
-        <p>We may disclose your information if required by law or if we believe such action is necessary to:</p>
+        <h2>8. Your rights and choices</h2>
         <ul>
-            <li>Comply with legal obligations</li>
-            <li>Protect our rights and property</li>
-            <li>Prevent fraud or security issues</li>
-            <li>Protect the personal safety of users or the public</li>
+            <li><strong>Access and copy:</strong> ask us for a copy of the personal information we hold about you.</li>
+            <li><strong>Correction:</strong> edit your details in the app under Profile, or ask us to correct them.</li>
+            <li><strong>Deletion:</strong> delete your account as described in section 7.</li>
+            <li><strong>Permissions:</strong> turn off camera, photo, location or notification access in your phone settings at any time.</li>
+            <li><strong>Blocking and reporting:</strong> block any user, or report any user or content, from their profile, listing or chat.</li>
+            <li><strong>Complaints:</strong> if you are in Ghana, you can also complain to the Data Protection Commission.</li>
         </ul>
+        <p>To use any of these rights, contact us using the details below. We will reply within 30 days.</p>
 
-        <h3>Business Transfers</h3>
-        <p>In the event of a merger, acquisition, or sale of assets, your information may be transferred to the new entity.</p>
+        <h2>9. Children</h2>
+        <p>Unyva is made for university students and is not directed at children. We do not knowingly collect personal information from children under 13. If we find that a child under 13 has given us personal information, we will delete it.</p>
 
-        <h2>4. Data Security</h2>
-        <p>We implement appropriate technical and organizational measures to protect your personal information against unauthorized access, alteration, disclosure, or destruction. These measures include:</p>
-        <ul>
-            <li>Encryption of data in transit and at rest</li>
-            <li>Secure server infrastructure</li>
-            <li>Regular security audits and updates</li>
-            <li>Access controls and authentication requirements</li>
-        </ul>
+        <h2>10. Where your data is processed</h2>
+        <p>Unyva is run from Ghana. Our service providers may store or process data in other countries. When that happens, we rely on their security and data protection commitments to keep your information protected, in line with Ghana's Data Protection Act, 2012 (Act 843).</p>
 
-        <div class="highlight">
-            <p>However, no method of transmission over the internet or electronic storage is 100% secure. While we strive to protect your information, we cannot guarantee absolute security.</p>
-        </div>
-
-        <h2>5. Your Rights and Choices</h2>
-        <p>You have the following rights regarding your personal information:</p>
-
-        <h3>Access and Portability</h3>
-        <p>You can request a copy of the personal information we hold about you.</p>
-
-        <h3>Correction</h3>
-        <p>You can update or correct your personal information through your account settings.</p>
-
-        <h3>Deletion</h3>
-        <p>You can request the deletion of your account and associated data. Please note that some information may be retained for legal or legitimate business purposes.</p>
-
-        <h3>Marketing Communications</h3>
-        <p>You can opt out of marketing communications at any time by contacting us or using the unsubscribe link in our emails.</p>
-
-        <h3>Data Portability</h3>
-        <p>You can request your data in a structured, commonly used format.</p>
-
-        <h2>6. Cookies and Tracking Technologies</h2>
-        <p>We may use cookies and similar technologies to enhance your experience:</p>
-        <ul>
-            <li><strong>Essential Cookies:</strong> Required for the app to function properly</li>
-            <li><strong>Analytics Cookies:</strong> Help us understand how you use our app</li>
-            <li><strong>Preference Cookies:</strong> Remember your settings and preferences</li>
-        </ul>
-        <p>You can control cookie settings through your device settings.</p>
-
-        <h2>7. Third-Party Services</h2>
-        <p>Our app may contain links to third-party websites or integrate with third-party services. We are not responsible for the privacy practices of these third parties. We encourage you to review their privacy policies.</p>
-
-        <h2>8. Children's Privacy</h2>
-        <p>Our services are intended for users who are at least 13 years old. We do not knowingly collect personal information from children under 13. If we become aware that we have collected personal information from a child under 13, we will take steps to delete such information.</p>
-
-        <h2>9. International Data Transfers</h2>
-        <p>Your information may be transferred to and processed in countries other than your own. We ensure that such transfers comply with applicable data protection laws and implement appropriate safeguards.</p>
-
-        <h2>10. Changes to This Privacy Policy</h2>
-        <p>We may update this Privacy Policy from time to time. We will notify you of any material changes by:</p>
-        <ul>
-            <li>Posting the updated policy in the app</li>
-            <li>Sending you an email notification</li>
-            <li>Displaying a prominent notice in the app</li>
-        </ul>
-        <p>Your continued use of our services after the effective date of changes constitutes acceptance of the updated policy.</p>
+        <h2>11. Changes to this policy</h2>
+        <p>We may update this policy from time to time. We will change the effective date at the top of this page. If a change is significant, we will also tell you in the app before it takes effect.</p>
 
         <div class="contact-info">
-            <h3>Contact Us</h3>
-            <p>If you have any questions about this Privacy Policy or our data practices, please contact us:</p>
+            <h2>12. Contact us</h2>
+            <p>Questions or requests about your privacy, or about this policy:</p>
             <ul>
-                <li><strong>Email:</strong> bytotips@gmail.com</li>
-                <li><strong>Address:</strong> University of Ghana, Legon, Accra, Ghana</li>
+                <li><strong>Email:</strong> <a href="mailto:bytotips@gmail.com">bytotips@gmail.com</a></li>
                 <li><strong>Phone:</strong> +233 50 329 7542</li>
+                <li><strong>Address:</strong> University of Ghana, Legon, Accra, Ghana</li>
             </ul>
         </div>
 
         <div class="last-updated">
-            <p>Last updated: December 1, 2025</p>
+            <p>Last updated: 9 December 2026</p>
         </div>
     </div>
 </body>
